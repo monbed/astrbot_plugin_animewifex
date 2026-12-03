@@ -3,10 +3,10 @@ display_name: 二次元老婆
 short_desc: 群聊每日抽二次元老婆，支持牛老婆、换老婆、交换老婆、图鉴和排行榜。
 desc: |
   群聊二次元老婆插件，基于 astrbot_plugin_AW 修改。
-  每天抽一位二次元老婆并显示角色名与作品出处，可以查看、牛走、更换或与群友交换老婆，各项玩法都有每日次数限制。
+  每天抽一位二次元老婆并显示角色名与作品出处，可以查看、牛走、更换或与群友交换老婆，被牛走还能当天复仇，各项玩法都有每日次数限制。
   得到过的老婆会记入图鉴，可以查看个人和全群的收集进度、本群排行榜，以及今天群里所有人的老婆。
   支持本地图库和自定义图床，次数、概率、禁言时长等可在插件配置中调整。
-version: "2.1.0"
+version: "2.2.0"
 author: monbed
 repo: https://github.com/monbed/astrbot_plugin_animewifex
 category: entertainment

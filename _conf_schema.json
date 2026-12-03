@@ -26,6 +26,18 @@
         "default": 0.20,
         "hint": "牛老婆成功的概率，取值范围 [0, 1]"
     },
+    "ntr_streak_penalty": {
+        "description": "连续牛同一人的成功率递减",
+        "type": "float",
+        "default": 0.5,
+        "hint": "对同一个人每连续牛成功一次，再牛 TA 的成功率降低的比例，取值范围 [0, 1]：0.5 表示每次减半，0 表示不递减。牛到别人、被对方复仇成功，或 7 天没再牛到对方后恢复"
+    },
+    "revenge_multiplier": {
+        "description": "复仇成功率倍率",
+        "type": "float",
+        "default": 2.0,
+        "hint": "老婆被牛走的人当天可以发送「复仇」反击一次，不消耗牛老婆次数。成功率 = NTR 成功概率 × 该倍率，最高 100%；设为 0 关闭复仇"
+    },
     "change_max_per_day": {
         "description": "每天换老婆最大次数",
         "type": "int",

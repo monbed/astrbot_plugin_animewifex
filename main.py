@@ -32,6 +32,8 @@ RANK_SINGLE_TOP_N = 10
 GROUP_WIVES_MAX_LINES = 30
 # 撞老婆播报中最多列出的群友数量
 CLASH_MAX_NAMES = 5
+# 连续牛到同一人的记录保留天数：超过这么多天没再牛到对方，成功率恢复
+STREAK_KEEP_DAYS = 7
 
 # 排行榜定义：(榜单名, 单独查看时的关键词, 数值单位)
 RANK_BOARDS = {
@@ -196,17 +198,39 @@ def short_date(date: str, today: str) -> str:
     return date
 
 
+def days_between(start, end) -> int | None:
+    """两个 ISO 日期相差的天数（end - start），任一无法解析时返回 None"""
+    try:
+        gap = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+    except (TypeError, ValueError):
+        return None
+    return gap.days
+
+
+def streak_count(profile, target: str, today: str) -> int:
+    """档案主人已连续牛到 target 的次数；换了目标、记录过期或无记录时为 0"""
+    streak = profile.get("streak") if isinstance(profile, dict) else None
+    if not isinstance(streak, dict) or streak.get("target") != target:
+        return 0
+    gap = days_between(streak.get("date"), today)
+    if gap is None or gap > STREAK_KEEP_DAYS:
+        return 0
+    return streak.get("count", 0)
+
+
 def normalize_profile(rec) -> dict | None:
     """校验单个用户的图鉴档案，补全缺失字段并丢弃类型不对的条目；不是字典时返回 None
 
     档案结构：{"nick": 昵称, "wives": {角色键: 首次解锁日期}, "stats": {统计项: 次数}}
+    另有可选的 "streak": {"target": 用户, "count": 次数, "date": 最近一次日期}，
+    记录正在连续牛到的对象，用于成功率递减。
     """
     if not isinstance(rec, dict):
         return None
     nick = rec.get("nick")
     wives = rec.get("wives")
     stats = rec.get("stats")
-    return {
+    profile = {
         "nick": nick if isinstance(nick, str) else "",
         "wives": {
             key: date
@@ -219,6 +243,19 @@ def normalize_profile(rec) -> dict | None:
             if isinstance(count, int) and not isinstance(count, bool) and count >= 0
         },
     }
+    streak = rec.get("streak")
+    if isinstance(streak, dict):
+        target, count, when = (streak.get(k) for k in ("target", "count", "date"))
+        if (
+            isinstance(target, str)
+            and target
+            and isinstance(count, int)
+            and not isinstance(count, bool)
+            and count > 0
+            and isinstance(when, str)
+        ):
+            profile["streak"] = {"target": target, "count": count, "date": when}
+    return profile
 
 
 # ==================== 主插件类 ====================
@@ -248,6 +285,10 @@ class WifePlugin(Star):
         self.need_prefix = self.config.get("need_prefix", False)
         self.ntr_max = self.config.get("ntr_max", 3)
         self.ntr_possibility = self.config.get("ntr_possibility", 0.20)
+        # 对同一人每连续牛成功一次，成功率降低的比例；0 表示不递减
+        self.ntr_streak_penalty = self._conf_float("ntr_streak_penalty", 0.5, 0.0, 1.0)
+        # 复仇成功率 = 牛老婆成功率 × 该倍率；0 表示关闭复仇
+        self.revenge_multiplier = self._conf_float("revenge_multiplier", 2.0, 0.0)
         self.change_max_per_day = self.config.get("change_max_per_day", 3)
         self.swap_max_per_day = self.config.get("swap_max_per_day", 2)
         self.reset_max_uses_per_day = self.config.get("reset_max_uses_per_day", 3)
@@ -262,6 +303,21 @@ class WifePlugin(Star):
         self.image_list_url = (
             self.config.get("image_list_url") or "https://animewife.dpdns.org/list.txt"
         )
+
+    def _conf_float(
+        self, key: str, default: float, low: float, high: float | None = None
+    ) -> float:
+        """读取数值型配置并限制在 [low, high] 内，类型不对或不是有效数字时用默认值"""
+        value = self.config.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = default
+        if value != value:  # NaN
+            value = default
+        value = max(low, value)
+        return value if high is None else min(high, value)
 
     def _resolve_timezone(self) -> ZoneInfo:
         """读取 AstrBot 全局时区配置（WebUI 系统设置 timezone），缺失或无效时回退默认值"""
@@ -287,6 +343,7 @@ class WifePlugin(Star):
             "群老婆图鉴": self.group_gallery,
             "老婆排行": self.wife_rank,
             "牛老婆": self.ntr_wife,
+            "复仇": self.revenge_wife,
             "重置牛": self.reset_ntr,
             "切换ntr开关状态": self.switch_ntr,
             "切换NTR开关状态": self.switch_ntr,
@@ -321,9 +378,10 @@ class WifePlugin(Star):
 
         raw = load_json(self.records_file)
         # ntr=牛老婆次数 change=换老婆次数 reset=重置机会次数 swap=交换请求次数
+        # revenge=当天可复仇的对象 {被牛者: {"date", "from": {牛走老婆的人: 被牛走的角色键}}}
         self.records = {
             key: sanitize_group_records(raw.get(key), f"records.json[{key}]")
-            for key in ("ntr", "change", "reset", "swap")
+            for key in ("ntr", "change", "reset", "swap", "revenge")
         }
         # 启动阶段尚无并发，清理无需加锁；校验丢弃过非法条目时同样需要落盘
         today = get_today(self.tz)
@@ -438,12 +496,20 @@ class WifePlugin(Star):
         return profile
 
     def _record_profile_events(
-        self, gid: str, today: str, unlocks=(), stats=()
+        self,
+        gid: str,
+        today: str,
+        unlocks=(),
+        stats=(),
+        streak=None,
+        end_streak=None,
     ) -> dict[str, int]:
         """把解锁与统计写入群图鉴档案（需在群锁内调用）
 
         unlocks: [(用户, 昵称, 图片标识)]，首次获得的角色记入图鉴
         stats:   [(用户, 昵称, 统计项)]，对应统计项加一
+        streak:  (用户, 对象)，用户又牛到了对象一次，连续次数加一（换了对象则从 1 重计）
+        end_streak: (用户, 对象)，用户对该对象的连续记录作废
         返回 {本次有新解锁的用户: 解锁后的收集数}。
         档案只是附加记录，读写失败时记日志并返回空结果，不影响抽老婆等主流程。
         """
@@ -459,6 +525,19 @@ class WifePlugin(Star):
             for uid, nick, stat in stats:
                 profile = self._touch_profile(profiles, uid, nick)
                 profile["stats"][stat] = profile["stats"].get(stat, 0) + 1
+            if streak:
+                uid, target = streak
+                profile = self._touch_profile(profiles, uid, None)
+                profile["streak"] = {
+                    "target": target,
+                    "count": streak_count(profile, target, today) + 1,
+                    "date": today,
+                }
+            if end_streak:
+                uid, target = end_streak
+                profile = profiles.get(uid)
+                if profile and profile.get("streak", {}).get("target") == target:
+                    del profile["streak"]
             self.save_group_profiles(gid, profiles)
             return unlocked
         except Exception:
@@ -825,7 +904,11 @@ class WifePlugin(Star):
         ntr_ok = profile["stats"].get("ntr_ok", 0)
         ntr_lost = profile["stats"].get("ntr_lost", 0)
         if ntr_ok or ntr_lost:
-            lines.append(f"牛到 {ntr_ok} 次 · 被牛 {ntr_lost} 次")
+            battle = f"牛到 {ntr_ok} 次 · 被牛 {ntr_lost} 次"
+            revenge_ok = profile["stats"].get("revenge_ok", 0)
+            if revenge_ok:
+                battle += f" · 复仇成功 {revenge_ok} 次"
+            lines.append(battle)
         if page == 1:
             top_sources = self._top_sources_text(profile["wives"])
             if top_sources:
@@ -945,6 +1028,7 @@ class WifePlugin(Star):
 
 【牛老婆功能】(概率较低😭)
 • 牛老婆 [@用户] - 有概率抢走别人的老婆
+• 复仇 [@用户] - 老婆被牛走后，当天可反击一次
 • 重置牛 [@用户] - 重置牛的次数(失败会禁言)
 
 【换老婆功能】
@@ -1008,7 +1092,15 @@ class WifePlugin(Star):
                 grp[uid] = rec
                 self.save_records()
 
-                if random.random() < self.ntr_possibility:
+                # 连续牛到同一个人时成功率逐次降低，避免盯着一个人牛
+                streak = 0
+                if self.ntr_streak_penalty > 0:
+                    streak = streak_count(
+                        self.load_group_profiles(gid).get(uid), tid, today
+                    )
+                chance = self.ntr_possibility * (1 - self.ntr_streak_penalty) ** streak
+
+                if random.random() < chance:
                     img = cfg[tid]["img"]
                     victim_nick = cfg[tid].get("owner")
                     cfg[uid] = {"img": img, "date": today, "owner": nick}
@@ -1021,6 +1113,7 @@ class WifePlugin(Star):
                         today,
                         unlocks=[(uid, nick, img)],
                         stats=[(uid, nick, "ntr_ok"), (tid, victim_nick, "ntr_lost")],
+                        streak=(uid, tid),
                     )
                     notes = (
                         [f"🆕 新老婆！图鉴已收集 {unlocked[uid]} 位~"]
@@ -1028,11 +1121,23 @@ class WifePlugin(Star):
                         else []
                     )
 
-                    replies.append(
-                        event.plain_result(
-                            f"{nick}，牛老婆成功！老婆已归你所有，恭喜恭喜~"
+                    text = f"{nick}，牛老婆成功！老婆已归你所有，恭喜恭喜~"
+                    if self.ntr_streak_penalty > 0:
+                        text += (
+                            f"\n你已连续 {streak + 1} 次牛到对方，成功率还会继续降低~"
+                            if streak
+                            else "\n下次再牛同一个人，成功率会降低哦~"
                         )
-                    )
+                    success = [Plain(text)]
+                    if self.revenge_multiplier > 0:
+                        # 记下这笔账：被牛的人今天可以找回来一次
+                        self._add_revenge(gid, tid, uid, wife_key(img), today)
+                        success = [
+                            Plain(text + "\n"),
+                            At(qq=tid),
+                            Plain(" 你的老婆被牛走了！今天内发送「复仇」可以反击一次~"),
+                        ]
+                    replies.append(self._plain(event.chain_result(success)))
                     if cancel_msg:
                         replies.append(event.plain_result(cancel_msg))
                     replies.append(
@@ -1044,9 +1149,126 @@ class WifePlugin(Star):
                     )
                 else:
                     remaining = self.ntr_max - rec["count"]
+                    fail = f"{nick}，很遗憾，牛失败了！你今天还可以再试{remaining}次~"
+                    if streak:
+                        fail += f"\n（你已连续 {streak} 次牛到对方，成功率降低了，换个人试试吧）"
+                    replies.append(event.plain_result(fail))
+
+        for reply in replies:
+            yield reply
+
+    def _add_revenge(self, gid: str, victim: str, robber: str, key: str, today: str):
+        """记录一次可复仇的机会并落盘（需在群锁内调用）"""
+        grp = self.records["revenge"].setdefault(gid, {})
+        rec = grp.get(victim)
+        if not rec or rec.get("date") != today or not isinstance(rec.get("from"), dict):
+            rec = {"date": today, "from": {}}
+        # 先删再加，保证最近一次牛走老婆的人排在最后
+        rec["from"].pop(robber, None)
+        rec["from"][robber] = key
+        grp[victim] = rec
+        self.save_records()
+
+    async def revenge_wife(self, event: AstrMessageEvent):
+        """复仇：对今天牛走自己老婆的人反击一次，成功率加倍，不消耗牛老婆次数"""
+        # 「复仇」是常用词的开头（如「复仇者联盟」），只响应单独的指令，避免闲聊误触发
+        if self._command_arg(event, "复仇"):
+            return
+
+        gid = str(event.message_obj.group_id)
+        uid = str(event.get_sender_id())
+        nick = event.get_sender_name()
+        today = get_today(self.tz)
+        picked = self.parse_at_target(event)
+
+        replies = []
+        async with self.get_group_lock(gid):
+            grp = self.records["revenge"].get(gid, {})
+            rec = grp.get(uid)
+            foes = rec.get("from") if rec and rec.get("date") == today else None
+            if not isinstance(foes, dict):
+                foes = {}
+            # 不 @ 时默认找最近一次牛走老婆的人
+            tid = picked or next(reversed(foes), None)
+            cfg = self.load_group_config(gid)
+
+            if self.revenge_multiplier <= 0:
+                replies.append(event.plain_result("复仇功能没有开启哦~"))
+            elif not self.ntr_statuses.get(gid, True):
+                replies.append(
+                    event.plain_result("牛老婆功能还没开启哦，请联系管理员开启~")
+                )
+            elif not foes:
+                replies.append(
+                    event.plain_result(f"{nick}，今天没有人牛走你的老婆，无仇可报哦~")
+                )
+            elif tid not in foes:
+                replies.append(
+                    event.plain_result(
+                        f"{nick}，对方今天没有牛走过你的老婆，"
+                        "直接发送「复仇」就能找到仇人哦~"
+                    )
+                )
+            elif not has_today_wife(cfg, tid, today):
+                # 对方手里没有老婆时不消耗机会
+                replies.append(
+                    event.plain_result(
+                        f"{nick}，对方现在没有老婆，这笔账先记着，等 TA 有老婆了再来~"
+                    )
+                )
+            else:
+                # 每笔账只能复仇一次，成败都销账
+                stolen_key = foes.pop(tid)
+                if not foes:
+                    del grp[uid]
+                self.save_records()
+
+                chance = min(1.0, self.ntr_possibility * self.revenge_multiplier)
+                if random.random() < chance:
+                    img = cfg[tid]["img"]
+                    foe_nick = cfg[tid].get("owner")
+                    cfg[uid] = {"img": img, "date": today, "owner": nick}
+                    del cfg[tid]
+                    self.save_group_config(gid, cfg)
+                    cancel_msg = self.cancel_swap_on_wife_change(gid, [uid, tid])
+                    # 复仇成功同样计入牛王榜与苦主榜；对方对自己的连续记录作废
+                    unlocked = self._record_profile_events(
+                        gid,
+                        today,
+                        unlocks=[(uid, nick, img)],
+                        stats=[
+                            (uid, nick, "ntr_ok"),
+                            (uid, nick, "revenge_ok"),
+                            (tid, foe_nick, "ntr_lost"),
+                        ],
+                        end_streak=(tid, uid),
+                    )
+                    notes = (
+                        [f"🆕 新老婆！图鉴已收集 {unlocked[uid]} 位~"]
+                        if uid in unlocked
+                        else []
+                    )
+                    outcome = (
+                        "老婆夺回来啦"
+                        if stolen_key and wife_key(img) == stolen_key
+                        else "对方现在的老婆归你了"
+                    )
+                    replies.append(
+                        event.plain_result(f"{nick}，复仇成功！{outcome}，这下扯平啦~")
+                    )
+                    if cancel_msg:
+                        replies.append(event.plain_result(cancel_msg))
+                    replies.append(
+                        self._plain(
+                            event.chain_result(
+                                self._build_wife_message(img, nick, notes)
+                            )
+                        )
+                    )
+                else:
                     replies.append(
                         event.plain_result(
-                            f"{nick}，很遗憾，牛失败了！你今天还可以再试{remaining}次~"
+                            f"{nick}，复仇失败了……这次机会已经用掉啦，下次看好老婆吧~"
                         )
                     )
 
