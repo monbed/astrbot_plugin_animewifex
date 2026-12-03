@@ -56,6 +56,12 @@
         "default": 300,
         "hint": "重置失败后禁言时长，单位秒"
     },
+    "clash_notice": {
+        "description": "撞老婆播报",
+        "type": "bool",
+        "default": true,
+        "hint": "抽老婆或换老婆时，如果今天已有群友拥有同一个角色，在结果里附带一句撞老婆提示"
+    },
     "image_base_url": {
         "description": "图片服务器基础 URL",
         "type": "string",
