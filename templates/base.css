@@ -1,0 +1,145 @@
+/* 所有模板共用的结构样式：只管尺寸、排版和文字截断，不管颜色、边框、圆角、阴影。
+   各模板的 style.css 排在它后面，负责外观，需要时也可以覆盖这里的数值。 */
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { width: 720px; font-size: 18px; line-height: 1.4; -webkit-font-smoothing: antialiased; }
+
+.card { position: relative; width: 720px; padding: 40px 28px 24px; overflow: hidden; }
+.card > * { position: relative; z-index: 1; }
+svg.ic { display: inline-block; vertical-align: middle; fill: currentColor; flex: none; }
+/* 背景装饰：都放在 .card 里并裁切，避免撑大整页截图 */
+.card > .deco { position: absolute; z-index: 0; pointer-events: none; }
+
+/* 标题 */
+.head { text-align: center; margin-bottom: 22px; }
+.kicker {
+  position: relative; display: inline-flex; align-items: center; gap: 8px;
+  padding: 5px 18px; font-size: 14px; font-weight: 800; letter-spacing: 3px;
+}
+.kicker svg.ic { width: 13px; height: 13px; }
+.title {
+  margin-top: 10px; font-size: 46px; font-weight: 900; line-height: 1.25; letter-spacing: 2px;
+  word-break: break-all;
+}
+/* 需要描边或发光的文字：模板可以用 ::before { content: attr(data-text) } 在后面叠一层 */
+.outlined { position: relative; z-index: 0; }
+.subtitle { margin-top: 2px; font-size: 17px; font-weight: 700; }
+.hearts { margin-top: 6px; }
+.hearts svg.ic { width: 14px; height: 14px; margin: 0 5px; }
+.hearts svg.ic:nth-child(2) { width: 20px; height: 20px; }
+
+/* 面板与收集进度 */
+.panel { margin-bottom: 20px; padding: 18px 20px; }
+.prog-top { display: flex; align-items: baseline; gap: 8px; }
+.prog-label { font-size: 17px; font-weight: 800; }
+.prog-count { font-size: 40px; font-weight: 900; line-height: 1; }
+.prog-total { font-size: 18px; font-weight: 800; }
+.prog-pct { margin-left: auto; padding: 3px 14px; font-size: 17px; font-weight: 900; }
+.prog-track { position: relative; height: 24px; margin-top: 10px; }
+.prog-fill { position: relative; height: 100%; min-width: 18px; max-width: 100%; }
+.prog-fill svg.ic { position: absolute; top: 50%; right: -13px; width: 30px; height: 30px; margin-top: -15px; }
+
+/* 数据小标签 */
+.chips { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.panel > .chips:first-child { margin-top: 0; }
+.chip { display: inline-flex; align-items: baseline; gap: 6px; padding: 5px 14px; font-size: 15px; font-weight: 700; }
+.chip b { font-size: 20px; font-weight: 900; }
+.tags { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
+.tags-title { font-size: 15px; font-weight: 800; }
+.tag {
+  max-width: 100%; padding: 3px 12px; font-size: 15px; font-weight: 700;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tag b { margin-left: 4px; }
+
+/* 分区标题 */
+.sec { margin-bottom: 20px; }
+.sec-title { display: flex; align-items: center; gap: 8px; margin: 0 4px 12px; }
+.sec-title svg.ic { width: 22px; height: 22px; }
+.sec-title .t { font-size: 24px; font-weight: 900; white-space: nowrap; }
+.sec-title .line { flex: 1; height: 0; }
+.sec-title .note { padding: 2px 12px; font-size: 14px; font-weight: 800; white-space: nowrap; }
+.empty { padding: 14px; text-align: center; font-weight: 700; }
+
+/* 老婆卡片 */
+.grid { display: grid; gap: 12px; }
+.grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.grid.cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.wife { min-width: 0; padding: 7px 7px 9px; text-align: center; }
+.pic { position: relative; width: 100%; aspect-ratio: 3 / 4; overflow: hidden; }
+.pic img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 15%; }
+.pic .ph {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  font-size: 58px; font-weight: 900;
+}
+.pic .badge {
+  position: absolute; left: 5px; bottom: 5px; max-width: calc(100% - 10px);
+  padding: 1px 8px; font-size: 13px; font-weight: 800;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pic .mark {
+  position: absolute; top: 5px; right: 5px; width: 38px; height: 38px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 17px; font-weight: 900;
+}
+/* 名字和归属最多两行，出处一行，放不下的显示省略号 */
+.wife .name, .wife .foot {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; word-break: break-all;
+}
+.wife .src { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wife .name { margin-top: 7px; font-size: 18px; font-weight: 900; line-height: 1.3; }
+.wife .src { font-size: 13px; font-weight: 600; }
+.wife .foot { margin-top: 2px; font-size: 14px; font-weight: 800; line-height: 1.35; }
+.cols-5 .wife { padding: 6px 6px 8px; }
+.cols-5 .wife .name { font-size: 16px; }
+.cols-5 .wife .src { font-size: 12px; }
+.cols-5 .wife .foot { font-size: 13px; }
+.cols-5 .pic .ph { font-size: 46px; }
+.cols-5 .pic .badge { font-size: 12px; padding: 1px 6px; }
+
+/* 排行 */
+.row { position: relative; display: flex; align-items: center; gap: 12px; margin-bottom: 10px; padding: 7px 18px 7px 7px; }
+.row:last-child { margin-bottom: 0; }
+.row .no {
+  flex: none; min-width: 42px; height: 42px; padding: 0 7px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 20px; font-weight: 900;
+}
+.row .crown { position: absolute; top: -13px; left: -6px; width: 30px; height: 30px; }
+.row .who { flex: none; width: 230px; font-size: 20px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .bar { flex: 1; height: 14px; overflow: hidden; }
+.row .bar i { display: block; height: 100%; min-width: 14px; }
+.row .val { flex: none; min-width: 78px; text-align: right; font-size: 15px; font-weight: 800; white-space: nowrap; }
+.row .val b { margin-right: 4px; font-size: 24px; font-weight: 900; }
+/* 发指令的人自己：带「你」标记；不在榜单显示范围内时补在榜单下面，和上面的名次隔开一点 */
+.you { flex: none; padding: 0 8px; font-size: 13px; font-weight: 900; line-height: 1.6; white-space: nowrap; }
+.row.me .who { width: 188px; }
+.row.out { margin-top: 18px; }
+.row .note { flex: 1; text-align: right; font-size: 16px; font-weight: 800; white-space: nowrap; }
+
+/* 奖牌小标签 */
+.medals { display: flex; flex-wrap: wrap; gap: 10px; }
+.medal { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 5px 16px 5px 5px; font-size: 17px; font-weight: 800; }
+.medal .no {
+  flex: none; min-width: 30px; height: 30px; padding: 0 5px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 16px; font-weight: 900;
+}
+.medal .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.medal b { flex: none; font-weight: 900; }
+
+/* 帮助 */
+.cmds { padding: 14px 16px; }
+.cmdrow { display: flex; align-items: center; gap: 10px; padding: 7px 0; }
+.cmdrow:first-child { padding-top: 0; }
+.cmdrow:last-child { padding-bottom: 0; border-bottom: 0; }
+.cmd { flex: none; padding: 4px 15px; font-size: 19px; font-weight: 900; white-space: nowrap; }
+.args { flex: none; font-size: 15px; font-weight: 700; white-space: nowrap; }
+.desc { flex: 1; min-width: 0; text-align: right; font-size: 17px; font-weight: 600; }
+
+/* 页脚 */
+.foot-lines { margin-top: 2px; text-align: center; font-size: 16px; font-weight: 800; }
+.foot-lines div { margin-bottom: 4px; }
+.brand { margin-top: 10px; text-align: center; font-size: 13px; font-weight: 800; letter-spacing: 3px; }
+.brand svg.ic { width: 11px; height: 11px; margin: 0 8px; }

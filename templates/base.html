@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=720, height=100">
+<!-- astrbot-t2i-shiki-runtime：本模板没有代码块。带上这个标记后，AstrBot 不会再往模板里注入 1.2MB 的代码高亮脚本，上传更快。 -->
+<style>
+/*@style*/
+</style>
+</head>
+<body class="accent-{{ accent | e }}">
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-crown" viewBox="0 0 24 24"><path d="M2.2 7.4l5 3.9L12 3.6l4.8 7.7 5-3.9-1.9 11.2H4.1L2.2 7.4z"/></symbol>
+</svg>
+<div class="card">
+  <!--@deco-->
+
+  <div class="head">
+    <div class="kicker"><svg class="ic"><use href="#i-orn2"/></svg><span>{{ kicker | e }}</span><svg class="ic"><use href="#i-orn2"/></svg></div>
+    <div class="title outlined" data-text="{{ title | e }}">{{ title | e }}</div>
+    {% if subtitle %}<div class="subtitle">{{ subtitle | e }}</div>{% endif %}
+    <div class="hearts"><svg class="ic"><use href="#i-orn1"/></svg><svg class="ic"><use href="#i-orn1"/></svg><svg class="ic"><use href="#i-orn1"/></svg></div>
+  </div>
+
+  {% if progress or stats or tags %}
+  <div class="panel">
+    {% if progress %}
+    <div class="prog-top">
+      <span class="prog-label">{{ progress.label | e }}</span>
+      <span class="prog-count">{{ progress.count }}</span>
+      {% if progress.total %}<span class="prog-total">/ {{ progress.total }} 位</span>{% else %}<span class="prog-total">位</span>{% endif %}
+      {% if progress.total %}<span class="prog-pct">{{ progress.percent | e }}%</span>{% endif %}
+    </div>
+    {% if progress.total %}
+    <div class="prog-track"><div class="prog-fill" style="width: {{ progress.width }}%"><svg class="ic"><use href="#i-orn1"/></svg></div></div>
+    {% endif %}
+    {% endif %}
+    {% if stats %}
+    <div class="chips">
+      {% for s in stats %}<span class="chip">{{ s.label | e }}<b>{{ s.value | e }}</b>{{ s.unit | e }}</span>{% endfor %}
+    </div>
+    {% endif %}
+    {% if tags %}
+    <div class="tags">
+      <span class="tags-title">{{ tags_title | e }}</span>
+      {% for t in tags %}<span class="tag">{{ t.text | e }}<b>×{{ t.count }}</b></span>{% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% for sec in sections %}
+  <div class="sec">
+    {% if sec.title %}
+    <div class="sec-title">
+      <svg class="ic"><use href="#i-orn1"/></svg>
+      <span class="t outlined" data-text="{{ sec.title | e }}">{{ sec.title | e }}</span>
+      <span class="line"></span>
+      {% if sec.note %}<span class="note">{{ sec.note | e }}</span>{% endif %}
+    </div>
+    {% endif %}
+
+    {% if sec.kind == "grid" %}
+    <div class="grid cols-{{ sec.cols }}">
+      {% for it in sec["items"] %}
+      <div class="wife{% if it.mine %} mine{% endif %}">
+        <div class="pic">
+          {% if it.thumb %}<img src="{{ it.thumb | e }}" alt="">{% else %}<div class="ph">{{ it.initial | e }}</div>{% endif %}
+          {% if it.badge %}<span class="badge">{{ it.badge | e }}</span>{% endif %}
+          {% if it.mark %}<span class="mark">{{ it.mark | e }}</span>{% endif %}
+        </div>
+        <div class="name">{{ it.name | e }}</div>
+        <div class="src">{% if it.source %}{{ it.source | e }}{% else %}&nbsp;{% endif %}</div>
+        {% if it.foot %}<div class="foot">{{ it.foot | e }}</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+
+    {% elif sec.kind == "rank" %}
+    {% if sec["items"] %}
+    <div class="rank">
+      {% for it in sec["items"] %}
+      <div class="row top{{ it.rank }}{% if it.me %} me{% endif %}{% if it.out %} out{% endif %}">
+        {% if it.rank == 1 %}<svg class="ic crown"><use href="#i-crown"/></svg>{% endif %}
+        <div class="no">{{ it.no | e }}</div>
+        <div class="who">{{ it.name | e }}</div>
+        {% if it.me %}<span class="you">你</span>{% endif %}
+        {% if it.note %}
+        <div class="note">{{ it.note | e }}</div>
+        {% else %}
+        <div class="bar"><i style="width: {{ it.bar }}%"></i></div>
+        <div class="val"><b>{{ it.value }}</b>{{ it.unit | e }}</div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty">{{ sec.empty | e }}</div>
+    {% endif %}
+
+    {% elif sec.kind == "medals" %}
+    <div class="medals">
+      {% for it in sec["items"] %}
+      <span class="medal top{{ it.rank }}{% if it.me %} me{% endif %}"><span class="no">{{ it.rank }}</span><span class="who">{{ it.name | e }}</span>{% if it.me %}<span class="you">你</span>{% endif %}<b>{{ it.value | e }}</b></span>
+      {% endfor %}
+    </div>
+
+    {% elif sec.kind == "help" %}
+    <div class="panel cmds">
+      {% for it in sec["items"] %}
+      <div class="cmdrow">
+        <span class="cmd">{{ it.cmd | e }}</span>
+        {% if it.args %}<span class="args">{{ it.args | e }}</span>{% endif %}
+        <span class="desc">{{ it.desc | e }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% endfor %}
+
+  {% if footer %}
+  <div class="foot-lines">{% for line in footer %}<div>{{ line | e }}</div>{% endfor %}</div>
+  {% endif %}
+  <div class="brand"><svg class="ic"><use href="#i-orn2"/></svg>ANIME WIFE<svg class="ic"><use href="#i-orn2"/></svg></div>
+</div>
+</body>
+</html>

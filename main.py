@@ -1,11 +1,8 @@
 import asyncio
-import json
 import os
 import random
 import re
 import time
-from collections import Counter
-from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -16,246 +13,100 @@ from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.event.filter import EventMessageType
 from astrbot.api.message_components import At, Plain, Image
 
+from .render import (
+    DEFAULT_IMAGE_TYPE,
+    DEFAULT_JPEG_QUALITY,
+    DEFAULT_RENDER_TIMEOUT,
+    DEFAULT_SCALE,
+    DEFAULT_TEMPLATE,
+    IMAGE_TYPES,
+    RANDOM_TEMPLATE,
+    RENDER_ATTEMPTS,
+    SCALE_LEVELS,
+    ThumbnailStore,
+    image_url,
+    list_templates,
+    load_card_template,
+    load_rendered,
+    render_options,
+    store_card,
+)
+from .storage import (
+    apply_gallery_cleanup,
+    backup_file,
+    format_wife,
+    get_today,
+    has_today_wife,
+    is_image_name,
+    load_json,
+    migrate_wife_data,
+    normalize_profile,
+    parse_image_list,
+    plan_gallery_cleanup,
+    sanitize_group_records,
+    save_json,
+    save_text,
+    seconds_until_next_midnight,
+    split_wife_key,
+    streak_count,
+    unlock_stamp,
+    wife_key,
+)
+from .texts import fill_text, load_texts, split_at
+from .views import (
+    ListView,
+    gallery_view,
+    group_gallery_view,
+    group_wives_view,
+    help_view,
+    pick_boards,
+    rank_view,
+)
+
+# 插件类必须定义在 main.py：这里放插件类、配置读取、指令分发，以及各条指令的处理
+# （要加群锁、读写群数据的部分）。不保存状态的部分在别的文件里：
+#   storage.py  数据文件的读写与记录结构
+#   texts.py    帮助内容、可自定义的回复与提示文案
+#   views.py    列表类回复（帮助、群老婆、图鉴、排行）的文字与卡片内容
+#   render.py   图片渲染辅助（模板、截图参数、缩略图）
+
 # IANA 时区数据由 requirements.txt 声明的 tzdata 保证
 DEFAULT_TIMEZONE = "Asia/Shanghai"
 
+# 下面四项是默认值，实际数值来自插件配置（见 _init_config）
 # 图鉴每页显示的老婆数量
 GALLERY_PAGE_SIZE = 20
-# 图鉴首页「常遇作品」与群图鉴「收集最多」显示的条目数
-GALLERY_TOP_N = 3
-# 群图鉴「最近解锁」显示的条目数
-GALLERY_RECENT_N = 10
 # 综合排行每个榜单显示的人数 / 单独查看某个榜单时显示的人数
 RANK_TOP_N = 5
 RANK_SINGLE_TOP_N = 10
-# 群老婆一览最多显示的行数，避免大群刷屏
+# 群老婆一览最多显示的老婆数，避免大群刷屏
 GROUP_WIVES_MAX_LINES = 30
+
 # 撞老婆播报中最多列出的群友数量
 CLASH_MAX_NAMES = 5
-# 连续牛到同一人的记录保留天数：超过这么多天没再牛到对方，成功率恢复
-STREAK_KEEP_DAYS = 7
+# 清理图鉴的预览和结果里，改名、删除各举几个例子
+CLEANUP_EXAMPLES = 5
+# 清理图鉴的预览在这么多秒内有效：「清理图鉴 确认」只执行这段时间里预览过的方案
+CLEANUP_CONFIRM_SECONDS = 600
+# 图片列表缓存的有效期（秒），过期后下次用到时重新获取
+LIST_CACHE_SECONDS = 3600
 
-# 排行榜定义：(榜单名, 单独查看时的关键词, 数值单位)
-RANK_BOARDS = {
-    "gallery": ("📖 图鉴榜", "图鉴", "位"),
-    "ntr_ok": ("🐂 牛王榜", "牛王", "次"),
-    "ntr_lost": ("😭 苦主榜", "苦主", "次"),
-}
+# 指令后面允许带的参数种类，用于判断一句话是不是指令（闲聊里碰巧以指令开头的不算）
+ARG_NONE = "none"  # 不带文字参数（可以 @人）
+ARG_NAME = "name"  # 可以空一格再写昵称
+ARG_PAGE = "page"  # 可以带页码
+ARG_BOARD = "board"  # 可以带榜单名
+ARG_CONFIRM = "confirm"  # 可以带「确认」
+CONFIRM_WORD = "确认"
+# 指令末尾可以带的标点和语气符号，「抽老婆！」「抽老婆~」同样算指令
+TRAILING_PUNCT = " \t\r\n!！?？。.~～,，、…"
+# 页码只认独立的一段（「2」「第2页」）；限制位数，避免超长数字串触发整数转换上限
+PAGE_TOKEN = re.compile(r"第?(\d{1,6})页?")
+# 榜单参数：若干个榜单名，可带「榜」字和分隔符；开头的「榜」是为了让「老婆排行榜」也能用
+BOARD_ARG = re.compile(r"榜?(?:[\s/、,，]*(?:图鉴|牛王|苦主)榜?)*")
 
-# ==================== 通用工具函数 ====================
-
-
-def get_today(tz: ZoneInfo) -> str:
-    """获取指定时区的当前日期字符串"""
-    return datetime.now(tz).date().isoformat()
-
-
-def seconds_until_next_midnight(tz: ZoneInfo) -> float:
-    """距指定时区下一个零点的秒数"""
-    now = datetime.now(tz)
-    next_midnight = datetime.combine(
-        (now + timedelta(days=1)).date(), datetime.min.time(), tzinfo=tz
-    )
-    return (next_midnight - now).total_seconds()
-
-
-def load_json(path: str, durable: bool = False) -> dict:
-    """安全加载 JSON 文件，文件不存在或内容无效时返回空字典
-
-    durable 用于长期累积、丢了无法重建的数据（如图鉴档案），此时：
-    - 内容无法解析的文件改名为 .broken 保留，避免随后的保存把它彻底覆盖；
-    - 文件存在但读不出来（被占用、权限等临时故障）时抛出 OSError，
-      调用方不能把这种情况当成「没有数据」再写回去。
-    """
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        logger.error(f"JSON 文件解析失败，可能已损坏，将以空数据载入: {path}")
-        if durable:
-            _backup_broken_file(path)
-        return {}
-    except OSError:
-        if durable:
-            logger.error(f"读取 JSON 文件失败: {path}")
-            raise
-        logger.error(f"读取 JSON 文件失败，将以空数据载入: {path}")
-        return {}
-    if not isinstance(data, dict):
-        logger.error(f"JSON 文件顶层不是字典，可能被外部修改，将以空数据载入: {path}")
-        if durable:
-            _backup_broken_file(path)
-        return {}
-    return data
-
-
-def _backup_broken_file(path: str) -> None:
-    """把损坏的数据文件改名为 .broken 留作人工恢复，失败只记日志"""
-    try:
-        os.replace(path, f"{path}.broken")
-        logger.error(f"已将损坏的文件备份为: {path}.broken")
-    except OSError:
-        logger.error(f"备份损坏的文件失败: {path}", exc_info=True)
-
-
-def save_json(path: str, data: dict, compact: bool = False) -> None:
-    """原子方式保存 JSON 文件：先写临时文件再替换，避免写入中断导致文件损坏
-
-    compact 为 True 时不缩进，用于条目多、无需手工编辑的文件（如图鉴档案）。
-
-    注意：函数内不能引入 await 点，全程同步执行才能保证
-    不同群锁下的并发协程不会交错写同一文件。
-    """
-    tmp_path = f"{path}.tmp"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            if compact:
-                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-            else:
-                json.dump(data, f, ensure_ascii=False, indent=4)
-        os.replace(tmp_path, path)
-    except Exception:
-        logger.exception(f"保存 JSON 文件失败: {path}")
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
-
-
-def sanitize_group_records(data, desc: str) -> dict:
-    """校验 {群: {用户: 记录字典}} 两层嵌套结构，被外部改坏的非法条目记 error 后丢弃
-
-    load_json 只保证顶层是字典；内层结构损坏若不在加载时过滤，
-    会在启动清理或命令处理中抛 AttributeError 导致插件加载失败。
-    """
-    if data is None:
-        return {}
-    if not isinstance(data, dict):
-        logger.error(f"{desc} 不是字典，可能被外部修改，已丢弃")
-        return {}
-    cleaned = {}
-    for gid, grp in data.items():
-        if not isinstance(grp, dict):
-            logger.error(f"{desc} 中群 {gid} 的数据不是字典，可能被外部修改，已丢弃")
-            continue
-        for uid, rec in grp.items():
-            if not isinstance(rec, dict):
-                logger.error(
-                    f"{desc} 中群 {gid} 用户 {uid} 的记录不是字典，可能被外部修改，已丢弃"
-                )
-        cleaned[gid] = {uid: rec for uid, rec in grp.items() if isinstance(rec, dict)}
-    return cleaned
-
-
-def migrate_wife_data(data) -> dict | None:
-    """老婆数据统一为 {"img", "date", "owner"} 字典；旧版位置列表自动迁移，无法识别返回 None"""
-    if isinstance(data, dict) and "img" in data:
-        return data
-    if isinstance(data, list) and len(data) >= 3:
-        return {"img": data[0], "date": data[1], "owner": data[2]}
-    return None
-
-
-def has_today_wife(cfg: dict, uid: str, today: str) -> bool:
-    """判断用户在群配置中是否拥有今天的老婆"""
-    wife = cfg.get(uid)
-    return isinstance(wife, dict) and wife.get("date") == today
-
-
-def wife_key(img) -> str:
-    """图片标识对应的角色键：去掉目录与扩展名
-
-    同一角色可能有多张图（扩展名不同），图床目录也可能调整，
-    图鉴与撞老婆都按角色键判断，而不是按图片路径。
-    """
-    if not isinstance(img, str):
-        return ""
-    return os.path.splitext(img)[0].split("/")[-1]
-
-
-def split_wife_key(key: str) -> tuple[str, str | None]:
-    """把角色键拆成 (角色名, 作品来源)，无来源时来源为 None"""
-    if "!" in key:
-        source, chara = key.split("!", 1)
-        return chara, source
-    return key, None
-
-
-def format_wife(key: str) -> str:
-    """角色键的展示文本：《作品》角色名"""
-    chara, source = split_wife_key(key)
-    return f"《{source}》{chara}" if source else chara
-
-
-def short_date(date: str, today: str) -> str:
-    """ISO 日期的简短展示：今年的只显示月-日"""
-    if len(date) == 10 and date[:4] == today[:4]:
-        return date[5:]
-    return date
-
-
-def days_between(start, end) -> int | None:
-    """两个 ISO 日期相差的天数（end - start），任一无法解析时返回 None"""
-    try:
-        gap = datetime.fromisoformat(end) - datetime.fromisoformat(start)
-    except (TypeError, ValueError):
-        return None
-    return gap.days
-
-
-def streak_count(profile, target: str, today: str) -> int:
-    """档案主人已连续牛到 target 的次数；换了目标、记录过期或无记录时为 0"""
-    streak = profile.get("streak") if isinstance(profile, dict) else None
-    if not isinstance(streak, dict) or streak.get("target") != target:
-        return 0
-    gap = days_between(streak.get("date"), today)
-    if gap is None or gap > STREAK_KEEP_DAYS:
-        return 0
-    return streak.get("count", 0)
-
-
-def normalize_profile(rec) -> dict | None:
-    """校验单个用户的图鉴档案，补全缺失字段并丢弃类型不对的条目；不是字典时返回 None
-
-    档案结构：{"nick": 昵称, "wives": {角色键: 首次解锁日期}, "stats": {统计项: 次数}}
-    另有可选的 "streak": {"target": 用户, "count": 次数, "date": 最近一次日期}，
-    记录正在连续牛到的对象，用于成功率递减。
-    """
-    if not isinstance(rec, dict):
-        return None
-    nick = rec.get("nick")
-    wives = rec.get("wives")
-    stats = rec.get("stats")
-    profile = {
-        "nick": nick if isinstance(nick, str) else "",
-        "wives": {
-            key: date
-            for key, date in (wives.items() if isinstance(wives, dict) else ())
-            if key and isinstance(date, str)
-        },
-        "stats": {
-            key: count
-            for key, count in (stats.items() if isinstance(stats, dict) else ())
-            if isinstance(count, int) and not isinstance(count, bool) and count >= 0
-        },
-    }
-    streak = rec.get("streak")
-    if isinstance(streak, dict):
-        target, count, when = (streak.get(k) for k in ("target", "count", "date"))
-        if (
-            isinstance(target, str)
-            and target
-            and isinstance(count, int)
-            and not isinstance(count, bool)
-            and count > 0
-            and isinstance(when, str)
-        ):
-            profile["streak"] = {"target": target, "count": count, "date": when}
-    return profile
+# 可以单独指定「始终发文字」的列表类指令
+VIEW_COMMANDS = ("老婆帮助", "群老婆", "老婆图鉴", "群老婆图鉴", "老婆排行")
 
 
 # ==================== 主插件类 ====================
@@ -270,37 +121,91 @@ class WifePlugin(Star):
         self._init_config()
         self._init_commands()
         self._init_storage()
-        coro = self._daily_cleanup_loop()
-        try:
-            self._daily_cleanup_task = asyncio.create_task(coro)
-        except RuntimeError:
-            # 无运行中的事件循环时关闭协程，避免 "coroutine never awaited" 告警
-            coro.close()
-            self._daily_cleanup_task = None
+        # {群: (预览过的清理方案, 预览的时间)}，见 clean_gallery
+        self._cleanup_previews = {}
+        self._daily_cleanup_task = None
+
+    async def initialize(self):
+        """插件加载完成后启动每天零点的清理任务
+
+        放在这里而不是 __init__：加载流程在实例化之后还有别的步骤，
+        中途失败的话，__init__ 里启动的任务没有人来取消。
+        """
+        if self._daily_cleanup_task is None or self._daily_cleanup_task.done():
+            self._daily_cleanup_task = asyncio.create_task(self._daily_cleanup_loop())
 
     def _init_config(self):
         """初始化配置参数（带默认值兜底，避免配置缺项导致加载失败）"""
         self.tz = self._resolve_timezone()
-        self.admins = self.config.get("admins", [])
-        self.need_prefix = self.config.get("need_prefix", False)
-        self.ntr_max = self.config.get("ntr_max", 3)
-        self.ntr_possibility = self.config.get("ntr_possibility", 0.20)
+        admins = self.config.get("admins")
+        self.admins = [str(x) for x in admins] if isinstance(admins, list) else []
+        self.need_prefix = bool(self.config.get("need_prefix", False))
+        self.ntr_max = self._conf_int("ntr_max", 3, 0)
+        self.ntr_possibility = self._conf_float("ntr_possibility", 0.20, 0.0, 1.0)
         # 对同一人每连续牛成功一次，成功率降低的比例；0 表示不递减
         self.ntr_streak_penalty = self._conf_float("ntr_streak_penalty", 0.5, 0.0, 1.0)
         # 复仇成功率 = 牛老婆成功率 × 该倍率；0 表示关闭复仇
         self.revenge_multiplier = self._conf_float("revenge_multiplier", 2.0, 0.0)
-        self.change_max_per_day = self.config.get("change_max_per_day", 3)
-        self.swap_max_per_day = self.config.get("swap_max_per_day", 2)
-        self.reset_max_uses_per_day = self.config.get("reset_max_uses_per_day", 3)
-        self.reset_success_rate = self.config.get("reset_success_rate", 0.30)
-        self.reset_mute_duration = self.config.get("reset_mute_duration", 300)
+        self.change_max_per_day = self._conf_int("change_max_per_day", 3, 0)
+        self.swap_max_per_day = self._conf_int("swap_max_per_day", 2, 0)
+        self.reset_max_uses_per_day = self._conf_int("reset_max_uses_per_day", 3, 0)
+        self.reset_success_rate = self._conf_float("reset_success_rate", 0.30, 0.0, 1.0)
+        self.reset_mute_duration = self._conf_int("reset_mute_duration", 300, 0)
         self.clash_notice = bool(self.config.get("clash_notice", True))
+        # 列表类回复（帮助、群老婆、图鉴、排行）的展示方式："image" 或 "text"
+        mode = str(self.config.get("render_mode", "image")).strip().lower()
+        self.render_mode = "text" if mode in ("text", "文字") else "image"
+        # 图片卡片用哪套模板；RANDOM_TEMPLATE 表示每次随机。名字是否有效到渲染时再核对
+        self.card_template = (
+            str(self.config.get("card_template") or DEFAULT_TEMPLATE).strip().lower()
+        )
+        # 「每次随机」时参与抽取的模板；空表示全部
+        pool = self.config.get("random_templates")
+        self.random_templates = (
+            [str(x).strip().lower() for x in pool] if isinstance(pool, list) else []
+        )
+        # 图片输出：清晰度、格式、质量、超时、发送方式
+        self.render_scale = self._conf_choice("render_scale", SCALE_LEVELS, DEFAULT_SCALE)
+        self.render_image_type = self._conf_choice(
+            "render_image_type", IMAGE_TYPES, DEFAULT_IMAGE_TYPE
+        )
+        self.render_jpeg_quality = self._conf_int(
+            "render_jpeg_quality", DEFAULT_JPEG_QUALITY, 1, 100
+        )
+        self.render_timeout = self._conf_int(
+            "render_timeout", DEFAULT_RENDER_TIMEOUT, 10, 120
+        )
+        # 成品图片怎么交给 AstrBot：存成本地文件，或在内存里转成 Base64
+        self.render_send_mode = self._conf_choice(
+            "render_send_mode", ("file", "base64"), "file"
+        )
+        # 图片由插件自己发出并检查结果，发送失败时这一次改发文字
+        self.render_send_fallback = bool(self.config.get("render_send_fallback", True))
+        # 图片模式下仍然始终发文字的指令
+        text_commands = self.config.get("render_text_commands")
+        self.render_text_commands = {
+            str(x).strip()
+            for x in (text_commands if isinstance(text_commands, list) else [])
+        } & set(VIEW_COMMANDS)
+        # 回复与提示文案 {文案键: 文字}：没填或填的不是文字时用默认文案
+        self.reply_texts = load_texts(self.config)
+        # 各类列表的条目上限；上限同时决定了图片的最大长度，所以限制在合理范围内
+        self.group_wives_max = self._conf_int(
+            "group_wives_max", GROUP_WIVES_MAX_LINES, 4, 40
+        )
+        self.gallery_page_size = self._conf_int(
+            "gallery_page_size", GALLERY_PAGE_SIZE, 4, 40
+        )
+        self.rank_top_n = self._conf_int("rank_top_n", RANK_TOP_N, 3, 10)
+        self.rank_single_top_n = self._conf_int(
+            "rank_single_top_n", RANK_SINGLE_TOP_N, 3, 30
+        )
         base_url = (
             self.config.get("image_base_url")
             or "https://cdn.jsdmirror.com/gh/monbed/wife@main"
         )
-        self.image_base_url = base_url.rstrip("/") + "/"
-        self.image_list_url = (
+        self.image_base_url = str(base_url).rstrip("/") + "/"
+        self.image_list_url = str(
             self.config.get("image_list_url") or "https://animewife.dpdns.org/list.txt"
         )
 
@@ -309,7 +214,10 @@ class WifePlugin(Star):
     ) -> float:
         """读取数值型配置并限制在 [low, high] 内，类型不对或不是有效数字时用默认值"""
         value = self.config.get(key, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, bool):
+            # 布尔值不是有效的数字配置，不能让 True 被当成 1
+            value = default
+        elif not isinstance(value, (int, float)):
             try:
                 value = float(value)
             except (TypeError, ValueError):
@@ -318,6 +226,21 @@ class WifePlugin(Star):
             value = default
         value = max(low, value)
         return value if high is None else min(high, value)
+
+    def _conf_int(
+        self, key: str, default: int, low: int, high: int | None = None
+    ) -> int:
+        """读取整数配置并限制在 [low, high] 内，类型不对时用默认值"""
+        value = self._conf_float(key, default, low, high)
+        try:
+            return int(value)
+        except (OverflowError, ValueError):
+            return default
+
+    def _conf_choice(self, key: str, choices, default: str) -> str:
+        """读取单选配置，取值不在 choices 里时用默认值"""
+        value = str(self.config.get(key) or default).strip().lower()
+        return value if value in choices else default
 
     def _resolve_timezone(self) -> ZoneInfo:
         """读取 AstrBot 全局时区配置（WebUI 系统设置 timezone），缺失或无效时回退默认值"""
@@ -333,27 +256,30 @@ class WifePlugin(Star):
             return ZoneInfo(DEFAULT_TIMEZONE)
 
     def _init_commands(self):
-        """初始化命令映射表"""
-        self.commands = {
-            "老婆帮助": self.wife_help,
-            "抽老婆": self.animewife,
-            "查老婆": self.search_wife,
-            "群老婆": self.group_wives,
-            "老婆图鉴": self.wife_gallery,
-            "群老婆图鉴": self.group_gallery,
-            "老婆排行": self.wife_rank,
-            "牛老婆": self.ntr_wife,
-            "复仇": self.revenge_wife,
-            "重置牛": self.reset_ntr,
-            "切换ntr开关状态": self.switch_ntr,
-            "切换NTR开关状态": self.switch_ntr,
-            "换老婆": self.change_wife,
-            "重置换": self.reset_change_wife,
-            "交换老婆": self.swap_wife,
-            "同意交换": self.agree_swap_wife,
-            "拒绝交换": self.reject_swap_wife,
-            "查看交换请求": self.view_swap_requests,
+        """初始化命令映射表：指令名 -> (处理函数, 允许的参数种类)"""
+        table = {
+            "老婆帮助": (self.wife_help, ARG_NONE),
+            "抽老婆": (self.animewife, ARG_NONE),
+            "查老婆": (self.search_wife, ARG_NAME),
+            "群老婆": (self.group_wives, ARG_NONE),
+            "老婆图鉴": (self.wife_gallery, ARG_PAGE),
+            "群老婆图鉴": (self.group_gallery, ARG_NONE),
+            "老婆排行": (self.wife_rank, ARG_BOARD),
+            "牛老婆": (self.ntr_wife, ARG_NAME),
+            "复仇": (self.revenge_wife, ARG_NONE),
+            "重置牛": (self.reset_ntr, ARG_NONE),
+            "切换ntr开关状态": (self.switch_ntr, ARG_NONE),
+            "切换NTR开关状态": (self.switch_ntr, ARG_NONE),
+            "换老婆": (self.change_wife, ARG_NONE),
+            "重置换": (self.reset_change_wife, ARG_NONE),
+            "交换老婆": (self.swap_wife, ARG_NONE),
+            "同意交换": (self.agree_swap_wife, ARG_NONE),
+            "拒绝交换": (self.reject_swap_wife, ARG_NONE),
+            "查看交换请求": (self.view_swap_requests, ARG_NONE),
+            "清理图鉴": (self.clean_gallery, ARG_CONFIRM),
         }
+        self.commands = {cmd: handler for cmd, (handler, _) in table.items()}
+        self._arg_kinds = {cmd: kind for cmd, (_, kind) in table.items()}
         # 按命令名长度降序排列，匹配时避免较短的命令意外截胡更长的命令
         self._command_names = sorted(self.commands, key=len, reverse=True)
 
@@ -367,6 +293,10 @@ class WifePlugin(Star):
         os.makedirs(self.config_dir, exist_ok=True)
         os.makedirs(self.img_dir, exist_ok=True)
         os.makedirs(self.profile_dir, exist_ok=True)
+        # 图片模式用的老婆缩略图缓存，可以随时整个删除，会按需重新生成
+        self.thumbs = ThumbnailStore(os.path.join(plugin_dir, "thumb"))
+        # 以「本地文件」方式发送时存放成品卡片的目录，里面的图片过几分钟会自动清理
+        self.card_dir = os.path.join(plugin_dir, "card")
 
         self.records_file = os.path.join(self.config_dir, "records.json")
         self.swap_requests_file = os.path.join(self.config_dir, "swap_requests.json")
@@ -516,11 +446,12 @@ class WifePlugin(Star):
         try:
             profiles = self.load_group_profiles(gid, strict=True)
             unlocked = {}
+            stamp = unlock_stamp(self.tz, today)
             for uid, nick, img in unlocks:
                 profile = self._touch_profile(profiles, uid, nick)
                 key = wife_key(img)
                 if key and key not in profile["wives"]:
-                    profile["wives"][key] = today
+                    profile["wives"][key] = stamp
                     unlocked[uid] = len(profile["wives"])
             for uid, nick, stat in stats:
                 profile = self._touch_profile(profiles, uid, nick)
@@ -564,7 +495,7 @@ class WifePlugin(Star):
         if len(names) > CLASH_MAX_NAMES:
             shown += f" 等{len(names)}人"
         chara = split_wife_key(key)[0]
-        return f"💥 撞老婆啦！{shown} 今天的老婆也是{chara}，要不要比比谁更爱她？"
+        return self._say("clash", 群友=shown, 角色=chara)
 
     def _new_wife_notes(
         self, gid: str, cfg: dict, uid: str, nick: str, img: str, today: str
@@ -576,7 +507,7 @@ class WifePlugin(Star):
         notes = []
         unlocked = self._record_profile_events(gid, today, unlocks=[(uid, nick, img)])
         if uid in unlocked:
-            notes.append(f"🆕 新老婆！图鉴已收集 {unlocked[uid]} 位~")
+            notes.append(self._say("new_wife", 收集数=unlocked[uid]))
         clash = self._clash_note(cfg, uid, img, today)
         if clash:
             notes.append(clash)
@@ -587,48 +518,85 @@ class WifePlugin(Star):
     def parse_at_target(self, event: AstrMessageEvent) -> str | None:
         """解析消息中的@目标用户
 
-        跳过所有指向机器人自身的 At，返回第一个有效的目标用户 QQ 号；未找到时返回 None
+        跳过指向机器人自身的 At 和「@全体成员」，返回第一个有效的目标用户 QQ 号；
+        未找到时返回 None。不排除「@全体成员」的话，回复里 @目标 时机器人会跟着 @全体。
         """
         if not event.message_obj or not hasattr(event.message_obj, "message"):
             return None
         self_id = str(event.get_self_id())
         for comp in event.message_obj.message:
-            if isinstance(comp, At) and str(comp.qq) != self_id:
-                return str(comp.qq)
+            if not isinstance(comp, At):
+                continue
+            qq = str(comp.qq).strip()
+            if qq and qq.lower() != "all" and qq != self_id:
+                return qq
         return None
 
-    def parse_target(self, event: AstrMessageEvent) -> str | None:
-        """解析命令目标用户"""
+    def parse_target(self, event: AstrMessageEvent, command: str) -> str | None:
+        """解析命令目标用户：优先取 @ 的人，其次按指令后面写的昵称在今天的老婆记录里找"""
         target = self.parse_at_target(event)
         if target:
             return target
 
-        msg = event.message_str.strip()
-        if msg.startswith("牛老婆") or msg.startswith("查老婆"):
-            parts = msg.split(maxsplit=1)
-            if len(parts) > 1:
-                name = parts[1]
-                group_id = str(event.message_obj.group_id)
-                cfg = self.load_group_config(group_id)
-                for uid, wife in cfg.items():
-                    if wife.get("owner") == name:
-                        return uid
+        name = self._command_arg(event, command)
+        if not name:
+            return None
+        cfg = self.load_group_config(str(event.message_obj.group_id))
+        # 先按原样找，找不到再去掉末尾的标点找一次（「查老婆 小明！」）
+        for candidate in dict.fromkeys((name, name.rstrip(TRAILING_PUNCT))):
+            if not candidate:
+                continue
+            for uid, wife in cfg.items():
+                if wife.get("owner") == candidate:
+                    return uid
         return None
 
-    def _command_arg(self, event: AstrMessageEvent, command: str) -> str:
-        """取命令名之后的文字参数，并去掉 @ 产生的文本
+    @staticmethod
+    def _clean_text(event: AstrMessageEvent) -> str:
+        """消息文字去掉 @ 产生的文本后的内容
 
-        aiocqhttp 会把「@昵称(QQ号)」拼进 message_str，其中的数字不能当作参数。
+        aiocqhttp 会把「@昵称(QQ号)」拼进 message_str，位置跟着 @ 在消息里的位置走；
+        去掉之后「@小红 查老婆」和「查老婆 @小红」都能认出指令，其中的数字也不会被当作参数。
         """
-        text = event.message_str
+        text = event.message_str or ""
         for comp in getattr(event.message_obj, "message", None) or []:
             if isinstance(comp, At):
                 name = getattr(comp, "name", "") or ""
                 text = text.replace(f"@{name}({comp.qq})", " ")
-        text = text.strip()
+        return text.strip()
+
+    def _command_arg(self, event: AstrMessageEvent, command: str) -> str:
+        """取命令名之后的文字参数（已去掉 @ 产生的文本）"""
+        text = self._clean_text(event)
         if text.startswith(command):
             text = text[len(command) :].strip()
         return text
+
+    def _match_command(self, text: str) -> str | None:
+        """判断一句话是不是指令，是则返回指令名
+
+        指令必须是整句话：指令名后面只能跟这条指令认得的参数，末尾可以带标点。
+        「换老婆次数还剩几次」这类碰巧以指令开头的闲聊不算指令。
+        """
+        for cmd in self._command_names:
+            if not text.startswith(cmd):
+                continue
+            rest = text[len(cmd) :]
+            arg = rest.strip(TRAILING_PUNCT)
+            kind = self._arg_kinds[cmd]
+            if not arg:
+                return cmd
+            if kind == ARG_NAME and rest[0].isspace():
+                return cmd
+            if kind == ARG_PAGE and all(
+                PAGE_TOKEN.fullmatch(token) for token in arg.split()
+            ):
+                return cmd
+            if kind == ARG_BOARD and BOARD_ARG.fullmatch(arg):
+                return cmd
+            if kind == ARG_CONFIRM and arg == CONFIRM_WORD:
+                return cmd
+        return None
 
     @staticmethod
     def _plain(result):
@@ -647,18 +615,19 @@ class WifePlugin(Star):
     @filter.event_message_type(EventMessageType.GROUP_MESSAGE)
     async def on_all_messages(self, event: AstrMessageEvent):
         """消息分发处理（仅群聊监听）"""
+        # AstrBot ≥ 4.30.0 的定时任务、后台工具结果也会走到这里，它们的文字是触发指令而不是群友发言
+        if getattr(event, "event_kind", "message") != "message":
+            return
         if not event.message_obj or not hasattr(event.message_obj, "group_id"):
             return
 
         if self.need_prefix and not event.is_at_or_wake_command:
             return
 
-        text = event.message_str.strip()
-        for cmd in self._command_names:
-            if text.startswith(cmd):
-                async for res in self.commands[cmd](event):
-                    yield res
-                break
+        cmd = self._match_command(self._clean_text(event))
+        if cmd:
+            async for res in self.commands[cmd](event):
+                yield res
 
     # ==================== 抽老婆与查询 ====================
 
@@ -683,7 +652,7 @@ class WifePlugin(Star):
                 img = cfg[uid]["img"]
 
         if not img:
-            yield event.plain_result("抱歉，今天的老婆获取失败了，请稍后再试~")
+            yield event.plain_result(self._say("fetch_fail"))
             return
         yield self._plain(
             event.chain_result(self._build_wife_message(img, nick, notes))
@@ -692,22 +661,25 @@ class WifePlugin(Star):
     async def search_wife(self, event: AstrMessageEvent):
         """查老婆"""
         gid = str(event.message_obj.group_id)
-        tid = self.parse_target(event) or str(event.get_sender_id())
+        tid = self.parse_target(event, "查老婆")
+        if not tid:
+            name = self._command_arg(event, "查老婆").rstrip(TRAILING_PUNCT)
+            if name:
+                # 写了昵称却没找到时明确告知，而不是悄悄改查发送者自己
+                yield event.plain_result(self._say("query_not_found", 名字=name))
+                return
+            tid = str(event.get_sender_id())
         today = get_today(self.tz)
 
         cfg = self.load_group_config(gid)
 
         if not has_today_wife(cfg, tid, today):
-            yield event.plain_result("没有发现老婆的踪迹，快去抽一个试试吧~")
+            yield event.plain_result(self._say("no_wife"))
             return
 
         img = cfg[tid]["img"]
-        owner = cfg[tid].get("owner", "未知用户")
-        chara, source = self._parse_wife_name(img)
-        if source:
-            text = f"{owner}的老婆是来自《{source}》的{chara}，羡慕吗？"
-        else:
-            text = f"{owner}的老婆是{chara}，羡慕吗？"
+        owner = cfg[tid].get("owner") or "神秘群友"
+        text = self._say("query", 昵称=owner, **self._wife_values(img))
         yield self._plain(event.chain_result(self._build_chain(text, img)))
 
     async def _load_wife_pool(self, refresh: bool = True) -> list[str]:
@@ -715,10 +687,13 @@ class WifePlugin(Star):
 
         refresh 为 False 时不发起网络请求，有缓存就直接用（即使已过期），
         供图鉴统计总数等只读场景使用，避免为显示一个数字等待网络。
+        不像图片文件名的条目不会进入图片池，见 is_image_name。
         """
         try:
             with os.scandir(self.img_dir) as entries:
-                local_imgs = [e.name for e in entries if e.is_file()]
+                local_imgs = [
+                    e.name for e in entries if e.is_file() and is_image_name(e.name)
+                ]
             if local_imgs:
                 return local_imgs
         except OSError:
@@ -730,44 +705,63 @@ class WifePlugin(Star):
             try:
                 cache_expired = (
                     time.time() - os.path.getmtime(self.wife_list_cache_file)
-                ) >= 3600
+                ) >= LIST_CACHE_SECONDS
                 with open(self.wife_list_cache_file, "r", encoding="utf-8") as f:
-                    cached_lines = [
-                        s for s in (line.strip() for line in f.read().splitlines()) if s
-                    ]
+                    cached_lines, _ = parse_image_list(f.read())
             except (OSError, UnicodeDecodeError):
                 pass
 
         if not refresh or (not cache_expired and cached_lines):
             return cached_lines
 
+        lines = await self._download_image_list()
+        if not lines:
+            return cached_lines
+        # 缓存写入失败不影响本次结果
+        try:
+            save_text(self.wife_list_cache_file, "\n".join(lines))
+        except OSError:
+            pass
+        return lines
+
+    async def _download_image_list(self) -> list[str]:
+        """从图片列表 URL 取回图片标识列表；取不到或内容不像图片列表时记日志并返回空列表
+
+        地址失效、被接管或中间有网关拦截时，状态码可能照样是 200，内容却是一个网页。
+        直接采用的话网页里的每一行都会被当成老婆抽出来，还会让图鉴清理把所有记录判成旧记录。
+        """
         try:
             timeout = aiohttp.ClientTimeout(total=10)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(self.image_list_url) as resp:
-                    if resp.status == 200:
-                        text = await resp.text()
-                        lines = [
-                            s for s in (line.strip() for line in text.splitlines()) if s
-                        ]
-                        if lines:
-                            # 缓存写入失败不影响本次结果
-                            try:
-                                with open(
-                                    self.wife_list_cache_file, "w", encoding="utf-8"
-                                ) as f:
-                                    f.write("\n".join(lines))
-                            except OSError:
-                                pass
-                            return lines
-        except Exception:
-            pass
+                    if resp.status != 200:
+                        logger.warning(f"获取图片列表失败: HTTP {resp.status}")
+                        return []
+                    text = await resp.text()
+        except Exception as exc:
+            logger.warning(f"获取图片列表失败: {exc!r}")
+            return []
+        lines, dropped = parse_image_list(text)
+        if dropped > len(lines):
+            logger.warning(
+                f"图片列表 URL 返回的内容不像图片列表（{len(lines)} 行是图片文件名，"
+                f"{dropped} 行不是），本次不采用，请检查「图片列表 URL」"
+            )
+            return []
+        if dropped:
+            logger.warning(f"图片列表里有 {dropped} 行不是图片文件名，已忽略")
+        return lines
 
-        return cached_lines
+    async def _fetch_wife_image(self, exclude_key: str | None = None) -> str | None:
+        """从图片池中随机抽取一张老婆图片，图片池为空时返回 None
 
-    async def _fetch_wife_image(self) -> str | None:
-        """从图片池中随机抽取一张老婆图片，图片池为空时返回 None"""
+        exclude_key: 不想抽到的角色键（换老婆时传当前老婆，避免换来换去还是同一位）；
+        图片池里只有这一位时仍然返回她。
+        """
         pool = await self._load_wife_pool()
+        if exclude_key:
+            others = [img for img in pool if wife_key(img) != exclude_key]
+            pool = others or pool
         return random.choice(pool) if pool else None
 
     async def _wife_pool_size(self) -> int:
@@ -779,13 +773,25 @@ class WifePlugin(Star):
         """从图片标识解析出 (角色名, 作品来源)，无来源时来源为 None"""
         return split_wife_key(wife_key(img))
 
+    def _local_image_path(self, img: str) -> str | None:
+        """图片标识对应的本地图库文件路径；不在本地图库里时返回 None
+
+        图片标识来自远程列表，读取前校验路径没有逃逸出图库目录。
+        """
+        base = os.path.abspath(self.img_dir)
+        path = os.path.abspath(os.path.join(base, img))
+        try:
+            inside = os.path.commonpath([base, path]) == base
+        except ValueError:
+            # Windows 上两个路径不在同一盘符
+            return None
+        return path if inside and os.path.isfile(path) else None
+
     def _build_image_component(self, img: str):
         """根据图片标识构建图片消息组件（本地优先，回退到 URL），失败返回 None"""
         try:
-            # 图片标识来自远程列表，本地读取前校验路径未逃逸出图库目录
-            base = os.path.abspath(self.img_dir)
-            path = os.path.abspath(os.path.join(base, img))
-            if os.path.commonpath([base, path]) == base and os.path.exists(path):
+            path = self._local_image_path(img)
+            if path:
                 return Image.fromFileSystem(path)
             return Image.fromURL(self.image_base_url + img)
         except Exception:
@@ -801,252 +807,260 @@ class WifePlugin(Star):
 
     def _build_wife_message(self, img: str, nick: str, notes=None) -> list:
         """构建「你今天的老婆是…」消息链，notes 为追加在正文后的提示行"""
-        chara, source = self._parse_wife_name(img)
-        if source:
-            text = f"{nick}，你今天的老婆是来自《{source}》的{chara}，请好好珍惜哦~"
-        else:
-            text = f"{nick}，你今天的老婆是{chara}，请好好珍惜哦~"
+        text = self._say("wife", 昵称=nick, **self._wife_values(img))
         if notes:
             text = "\n".join([text, *notes])
         return self._build_chain(text, img)
 
-    # ==================== 群老婆一览、图鉴与排行 ====================
+    def _wife_values(self, img: str) -> dict:
+        """文案里和老婆有关的占位符：{角色} {作品}，以及连成一句的 {老婆}"""
+        chara, source = self._parse_wife_name(img)
+        return {
+            "角色": chara,
+            "作品": source or "",
+            "老婆": f"来自《{source}》的{chara}" if source else chara,
+        }
+
+    def _say(self, key: str, **values) -> str:
+        """取一条回复文案（配置里改过就用改过的）并填入占位符"""
+        return fill_text(self.reply_texts[key], values)
+
+    def _say_at(self, key: str, qq: str, **values) -> list:
+        """取一条带 {目标} 的文案拼成消息链：{目标} 的位置换成 @qq
+
+        文案被改得不含 {目标} 时只有文字，不 @ 人。
+        """
+        before, after = split_at(self.reply_texts[key], values)
+        if after is None:
+            return [Plain(before)]
+        chain = [Plain(before)] if before else []
+        chain.append(At(qq=qq))
+        if after:
+            chain.append(Plain(after))
+        return chain
+
+    # ==================== 图文切换 ====================
+
+    async def _send_view(
+        self,
+        event: AstrMessageEvent,
+        command: str,
+        view: ListView | None,
+        empty: str = "",
+    ):
+        """发出一个列表类回复；view 为 None 表示列表还没有内容，改发 empty 这条提示"""
+        if view is None:
+            yield event.plain_result(self._say(empty))
+            return
+        result = await self._view_result(event, command, view)
+        if result is not None:
+            yield result
+
+    async def _view_result(
+        self, event: AstrMessageEvent, command: str, view: ListView
+    ):
+        """列表类回复的统一出口，返回要发送的结果；图片已经由这里发出时返回 None
+
+        图片模式下把内容渲染成卡片；文字模式、该指令被设为始终发文字、渲染失败，
+        或图片没发出去时，返回文字结果。两种结果的内容都来自同一个 view。
+        """
+        if self.render_mode == "image" and command not in self.render_text_commands:
+            data = await self._render_card(view.card)
+            if data:
+                result = event.chain_result([await self._card_image(data)])
+                if not self.render_send_fallback:
+                    return result
+                # 交给 AstrBot 发送的话，发送失败只会记日志，群里什么都收不到；
+                # 这里自己发，协议端报错时还能改发文字
+                try:
+                    await event.send(result)
+                    return None
+                except Exception:
+                    logger.error("图片发送失败，本次改用文字回复", exc_info=True)
+        return self._plain(event.plain_result(view.text))
+
+    async def _card_image(self, data: bytes):
+        """按配置的发送方式把成品图片包装成图片消息组件"""
+        if self.render_send_mode == "file":
+            try:
+                path = await asyncio.to_thread(store_card, self.card_dir, data)
+                return Image.fromFileSystem(path)
+            except OSError:
+                logger.error("保存卡片图片失败，本次改用 Base64 发送", exc_info=True)
+        return Image.fromBytes(data)
+
+    @staticmethod
+    def _load_templates() -> dict[str, dict]:
+        """可用的卡片模板 {模板名: {"title", "desc"}}；同步读文件，放到线程里调用"""
+        templates = list_templates()
+        if not templates:
+            raise ValueError("模板目录里没有可用的卡片模板")
+        return templates
+
+    def _pick_template(self, templates: dict) -> str:
+        """按配置选出这次渲染用的模板名；配置的名字不存在时用默认模板"""
+        if self.card_template == RANDOM_TEMPLATE:
+            # 随机模板池里勾选的参与抽取；没勾选或勾选的都不存在时全部参与
+            pool = [name for name in templates if name in self.random_templates]
+            return random.choice(pool or list(templates))
+        if self.card_template in templates:
+            return self.card_template
+        return DEFAULT_TEMPLATE if DEFAULT_TEMPLATE in templates else next(iter(templates))
+
+    async def _render_card(self, card: dict) -> bytes | None:
+        """用 AstrBot 的文转图服务把卡片渲染成图片，返回检查过的图片内容；失败返回 None"""
+        try:
+            await self._attach_thumbs(card)
+            templates = await asyncio.to_thread(self._load_templates)
+            template = await asyncio.to_thread(
+                load_card_template, self._pick_template(templates)
+            )
+            options = render_options(
+                self.render_scale, self.render_image_type, self.render_jpeg_quality
+            )
+            return await asyncio.wait_for(
+                self._request_card(template, card, options), self.render_timeout
+            )
+        except Exception:
+            logger.error("图片渲染失败，本次改用文字回复", exc_info=True)
+            return None
+
+    async def _request_card(self, template: str, card: dict, options: dict) -> bytes:
+        """请求文转图服务出图并取回图片内容；拿到的不是图片时再试一次，仍不行抛出 ValueError
+
+        让服务直接回传图片（而不是先拿地址再去取），少一次请求，
+        也不依赖协议端或 AstrBot 之后还能访问到那个地址。
+        """
+        error = None
+        for attempt in range(RENDER_ATTEMPTS):
+            if attempt:
+                logger.warning(f"文转图服务没有返回有效的图片，重试一次: {error}")
+            path = await self.html_render(
+                template, card, return_url=False, options=options
+            )
+            try:
+                return await asyncio.to_thread(load_rendered, path)
+            except ValueError as exc:
+                error = exc
+        raise ValueError(f"文转图服务没有返回有效的图片: {error}")
+
+    async def _attach_thumbs(self, card: dict) -> None:
+        """给卡片里每一格老婆配上内嵌缩略图 "thumb"；拿不到的留空，由模板显示占位
+
+        每一格带着 "key"（角色键）和 "img"（图片标识）。图鉴里的老婆只记了角色键，
+        这里用图片池找回一张图片；群老婆的格子本来就带着今天抽到的那张。
+        """
+        items = [
+            item
+            for section in card.get("sections", ())
+            if section.get("kind") == "grid"
+            for item in section["items"]
+        ]
+        if not items:
+            return
+        if any(not item.get("img") for item in items):
+            images = await self._wife_images_by_key()
+            for item in items:
+                item["img"] = item.get("img") or images.get(item.get("key"))
+        sources = {}
+        for item in items:
+            img = item.get("img")
+            if img and img not in sources:
+                local_path = self._local_image_path(img)
+                url = None if local_path else image_url(self.image_base_url, img)
+                sources[img] = (local_path, url)
+        thumbs = await self.thumbs.load(sources)
+        for item in items:
+            item.pop("key", None)
+            item["thumb"] = thumbs.get(item.pop("img", None), "")
+
+    async def _wife_images_by_key(self) -> dict[str, str]:
+        """{角色键: 图片标识}，用图片池把图鉴里的角色对应回一张图片；同一角色取第一张"""
+        images = {}
+        for img in await self._load_wife_pool(refresh=False):
+            images.setdefault(wife_key(img), img)
+        return images
+
+    @staticmethod
+    def _page_arg(arg: str) -> int:
+        """从指令后面的参数里取页码（「2」「第2页」），没写时为 1"""
+        for token in arg.strip(TRAILING_PUNCT).split():
+            match = PAGE_TOKEN.fullmatch(token)
+            if match:
+                return int(match.group(1))
+        return 1
+
+    # ==================== 帮助、群老婆一览、图鉴与排行 ====================
+    # 这几条指令在这里只取数据，文字和卡片的内容都由 views.py 生成
+
+    async def wife_help(self, event: AstrMessageEvent):
+        """显示帮助信息"""
+        async for res in self._send_view(event, "老婆帮助", help_view()):
+            yield res
 
     async def group_wives(self, event: AstrMessageEvent):
         """群老婆一览：列出今天群里所有人的老婆"""
         gid = str(event.message_obj.group_id)
-        today = get_today(self.tz)
-        cfg = self.load_group_config(gid)
-
-        owners_by_wife = {}
-        for uid, wife in cfg.items():
-            if not has_today_wife(cfg, uid, today):
-                continue
-            key = wife_key(wife.get("img"))
-            if key:
-                owner = str(wife.get("owner") or "神秘群友")
-                owners_by_wife.setdefault(key, []).append(owner)
-
-        if not owners_by_wife:
-            yield event.plain_result("今天群里还没有人抽老婆，快来抢第一个吧~")
-            return
-
-        # 撞老婆的排在前面，其余保持原有顺序
-        items = sorted(owners_by_wife.items(), key=lambda kv: -len(kv[1]))
-        total = sum(len(owners) for owners in owners_by_wife.values())
-        lines = [f"【今日群老婆】共 {total} 人"]
-        for key, owners in items[:GROUP_WIVES_MAX_LINES]:
-            mark = "💥 " if len(owners) > 1 else ""
-            lines.append(f"{mark}{'、'.join(owners)}：{format_wife(key)}")
-        if len(items) > GROUP_WIVES_MAX_LINES:
-            rest = len(items) - GROUP_WIVES_MAX_LINES
-            lines.append(f"……还有 {rest} 位老婆没有列出")
-        yield self._plain(event.plain_result("\n".join(lines)))
-
-    @staticmethod
-    def _progress_text(label: str, count: int, total: int) -> str:
-        """收集进度文本；拿不到角色总数时只显示已收集数"""
-        if total <= 0:
-            return f"{label} {count} 位"
-        percent = min(100.0, count / total * 100)
-        return f"{label} {count} / {total} 位（{percent:.1f}%）"
-
-    @staticmethod
-    def _top_sources_text(keys) -> str | None:
-        """统计角色键中出现最多的作品；没有重复出现的作品时返回 None"""
-        counter = Counter(
-            source for source in (split_wife_key(key)[1] for key in keys) if source
+        uid = str(event.get_sender_id())
+        view = group_wives_view(
+            self.load_group_config(gid), uid, get_today(self.tz), self.group_wives_max
         )
-        top = counter.most_common(GALLERY_TOP_N)
-        if not top or top[0][1] < 2:
-            return None
-        return "常遇作品：" + "、".join(f"{source}×{n}" for source, n in top)
+        async for res in self._send_view(event, "群老婆", view, "group_wives_empty"):
+            yield res
 
     async def wife_gallery(self, event: AstrMessageEvent):
         """老婆图鉴：查看自己或 @用户 已解锁的老婆"""
         gid = str(event.message_obj.group_id)
         uid = str(event.get_sender_id())
         tid = self.parse_at_target(event) or uid
-        today = get_today(self.tz)
+        profiles = self.load_group_profiles(gid)
 
-        profile = self.load_group_profiles(gid).get(tid)
-        if not profile or not profile["wives"]:
-            yield event.plain_result(
-                "你的图鉴还是空的，快去抽老婆解锁吧~"
-                if tid == uid
-                else "对方的图鉴还是空的哦~"
+        view = None
+        if (profiles.get(tid) or {}).get("wives"):
+            view = gallery_view(
+                profiles,
+                tid,
+                uid,
+                event.get_sender_name(),
+                self._page_arg(self._command_arg(event, "老婆图鉴")),
+                get_today(self.tz),
+                self.gallery_page_size,
+                await self._wife_pool_size(),
             )
-            return
-
-        if tid == uid:
-            name = event.get_sender_name() or profile["nick"] or "你"
-        else:
-            name = profile["nick"] or "对方"
-        # 最近解锁的排在前面
-        wives = sorted(
-            profile["wives"].items(), key=lambda kv: (kv[1], kv[0]), reverse=True
-        )
-        pages = (len(wives) - 1) // GALLERY_PAGE_SIZE + 1
-        # 页码只认独立的一段（「2」「第2页」），不从昵称等文字里抠数字；
-        # 限制位数，避免超长数字串触发整数转换上限
-        page = 1
-        for token in self._command_arg(event, "老婆图鉴").split():
-            match = re.fullmatch(r"第?(\d{1,6})页?", token)
-            if match:
-                page = min(max(int(match.group(1)), 1), pages)
-                break
-
-        total = await self._wife_pool_size()
-        lines = [
-            f"【{name}的老婆图鉴】",
-            self._progress_text("已收集", len(wives), total),
-        ]
-        ntr_ok = profile["stats"].get("ntr_ok", 0)
-        ntr_lost = profile["stats"].get("ntr_lost", 0)
-        if ntr_ok or ntr_lost:
-            battle = f"牛到 {ntr_ok} 次 · 被牛 {ntr_lost} 次"
-            revenge_ok = profile["stats"].get("revenge_ok", 0)
-            if revenge_ok:
-                battle += f" · 复仇成功 {revenge_ok} 次"
-            lines.append(battle)
-        if page == 1:
-            top_sources = self._top_sources_text(profile["wives"])
-            if top_sources:
-                lines.append(top_sources)
-        if pages > 1:
-            lines.append(f"—— 第 {page}/{pages} 页 ——")
-        start = (page - 1) * GALLERY_PAGE_SIZE
-        for key, date in wives[start : start + GALLERY_PAGE_SIZE]:
-            lines.append(f"{short_date(date, today)} {format_wife(key)}")
-        if page < pages:
-            lines.append(f"发送「老婆图鉴 {page + 1}」查看下一页")
-        yield self._plain(event.plain_result("\n".join(lines)))
+        empty = "gallery_empty" if tid == uid else "gallery_empty_other"
+        async for res in self._send_view(event, "老婆图鉴", view, empty):
+            yield res
 
     async def group_gallery(self, event: AstrMessageEvent):
         """群老婆图鉴：全群合计的收集进度"""
         gid = str(event.message_obj.group_id)
-        today = get_today(self.tz)
+        uid = str(event.get_sender_id())
         profiles = self.load_group_profiles(gid)
 
-        # 每个角色在本群最早的解锁记录：{角色键: (日期, 解锁者)}
-        first_unlock = {}
-        for uid, profile in profiles.items():
-            for key, date in profile["wives"].items():
-                current = first_unlock.get(key)
-                if current is None or date < current[0]:
-                    first_unlock[key] = (date, profile["nick"] or uid)
-
-        if not first_unlock:
-            yield event.plain_result("本群图鉴还是空的，快去抽老婆解锁吧~")
-            return
-
-        collectors = sorted(
-            (
-                (profile["nick"] or uid, len(profile["wives"]))
-                for uid, profile in profiles.items()
-                if profile["wives"]
-            ),
-            key=lambda item: -item[1],
-        )
-        total = await self._wife_pool_size()
-        lines = [
-            "【本群老婆图鉴】",
-            self._progress_text("全群已收集", len(first_unlock), total)
-            + f"，{len(collectors)} 人参与",
-            "收集最多："
-            + "、".join(f"{name}（{n}）" for name, n in collectors[:GALLERY_TOP_N]),
-        ]
-        top_sources = self._top_sources_text(first_unlock)
-        if top_sources:
-            lines.append(top_sources)
-        lines.append("最近解锁：")
-        recent = sorted(
-            first_unlock.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True
-        )
-        for key, (date, name) in recent[:GALLERY_RECENT_N]:
-            lines.append(f"{short_date(date, today)} {format_wife(key)} — {name}")
-        yield self._plain(event.plain_result("\n".join(lines)))
-
-    @staticmethod
-    def _rank(profiles: dict, board: str) -> list[tuple[str, int]]:
-        """计算某个榜单的排名 [(昵称, 数值)]，数值为 0 的不上榜"""
-        ranking = []
-        for uid, profile in profiles.items():
-            if board == "gallery":
-                value = len(profile["wives"])
-            else:
-                value = profile["stats"].get(board, 0)
-            if value > 0:
-                ranking.append((profile["nick"] or uid, value))
-        ranking.sort(key=lambda item: -item[1])
-        return ranking
+        view = None
+        if any(profile["wives"] for profile in profiles.values()):
+            view = group_gallery_view(
+                profiles, uid, get_today(self.tz), await self._wife_pool_size()
+            )
+        async for res in self._send_view(
+            event, "群老婆图鉴", view, "group_gallery_empty"
+        ):
+            yield res
 
     async def wife_rank(self, event: AstrMessageEvent):
         """老婆排行：图鉴榜、牛王榜、苦主榜；带榜单名时只看该榜"""
         gid = str(event.message_obj.group_id)
-        profiles = self.load_group_profiles(gid)
-
-        arg = self._command_arg(event, "老婆排行")
-        selected = [
-            board for board, (_, keyword, _) in RANK_BOARDS.items() if keyword in arg
-        ]
-        boards = selected or list(RANK_BOARDS)
-        top_n = RANK_SINGLE_TOP_N if len(boards) == 1 else RANK_TOP_N
-
-        lines = ["【本群老婆排行】"]
-        has_data = False
-        for board in boards:
-            title, _, unit = RANK_BOARDS[board]
-            ranking = self._rank(profiles, board)[:top_n]
-            lines.append(title)
-            if not ranking:
-                lines.append("暂无数据")
-                continue
-            has_data = True
-            for index, (name, value) in enumerate(ranking, 1):
-                lines.append(f"{index}. {name} — {value} {unit}")
-
-        if not has_data and not selected:
-            yield event.plain_result("本群还没有排行数据，快去抽老婆吧~")
-            return
-        yield self._plain(event.plain_result("\n".join(lines)))
-
-    # ==================== 帮助命令 ====================
-
-    async def wife_help(self, event: AstrMessageEvent):
-        """显示帮助信息"""
-        help_text = """
-【基础命令】
-• 抽老婆 - 每天抽取一个二次元老婆
-• 查老婆 [@用户] - 查看别人的老婆
-• 群老婆 - 查看今天群里所有人的老婆
-
-【图鉴与排行】
-• 老婆图鉴 [@用户] [页码] - 查看已解锁的老婆
-• 群老婆图鉴 - 查看全群的收集进度
-• 老婆排行 [图鉴/牛王/苦主] - 查看本群排行榜
-
-【牛老婆功能】(概率较低😭)
-• 牛老婆 [@用户] - 有概率抢走别人的老婆
-• 复仇 [@用户] - 老婆被牛走后，当天可反击一次
-• 重置牛 [@用户] - 重置牛的次数(失败会禁言)
-
-【换老婆功能】
-• 换老婆 - 丢弃当前老婆换新的
-• 重置换 [@用户] - 重置换老婆的次数(失败会禁言)
-
-【交换功能】
-• 交换老婆 [@用户] - 向别人发起老婆交换请求
-• 同意交换 [@发起者] - 同意交换请求
-• 拒绝交换 [@发起者] - 拒绝交换请求
-• 查看交换请求 - 查看当前的交换请求
-
-【管理员命令】
-• 切换ntr开关状态 - 开启/关闭NTR功能
-
-💡 提示：部分命令有每日使用次数限制
-"""
-        yield self._plain(event.plain_result(help_text.strip()))
+        uid = str(event.get_sender_id())
+        view = rank_view(
+            self.load_group_profiles(gid),
+            uid,
+            event.get_sender_name(),
+            pick_boards(self._command_arg(event, "老婆排行")),
+            self.rank_top_n,
+            self.rank_single_top_n,
+        )
+        async for res in self._send_view(event, "老婆排行", view, "rank_empty"):
+            yield res
 
     # ==================== 牛老婆相关 ====================
 
@@ -1057,7 +1071,7 @@ class WifePlugin(Star):
         nick = event.get_sender_name()
         today = get_today(self.tz)
 
-        tid = self.parse_target(event)
+        tid = self.parse_target(event, "牛老婆")
 
         # 锁内只收集回复、出锁后统一发送，避免持锁等待消息发送
         replies = []
@@ -1069,24 +1083,18 @@ class WifePlugin(Star):
 
             cfg = self.load_group_config(gid)
             if not self.ntr_statuses.get(gid, True):
-                replies.append(
-                    event.plain_result("牛老婆功能还没开启哦，请联系管理员开启~")
-                )
+                replies.append(event.plain_result(self._say("ntr_off")))
             elif not tid or tid == uid:
-                msg = (
-                    "请@你想牛的对象，或输入完整的昵称哦~"
-                    if not tid
-                    else "不能牛自己呀，换个人试试吧~"
-                )
-                replies.append(event.plain_result(f"{nick}，{msg}"))
+                key = "ntr_no_target" if not tid else "ntr_self"
+                replies.append(event.plain_result(self._say(key, 昵称=nick)))
             elif rec["count"] >= self.ntr_max:
                 replies.append(
                     event.plain_result(
-                        f"{nick}，你今天已经牛了{self.ntr_max}次啦，明天再来吧~"
+                        self._say("ntr_limit", 昵称=nick, 上限=self.ntr_max)
                     )
                 )
             elif not has_today_wife(cfg, tid, today):
-                replies.append(event.plain_result("对方今天还没有老婆可牛哦~"))
+                replies.append(event.plain_result(self._say("ntr_no_wife")))
             else:
                 rec["count"] += 1
                 grp[uid] = rec
@@ -1116,17 +1124,22 @@ class WifePlugin(Star):
                         streak=(uid, tid),
                     )
                     notes = (
-                        [f"🆕 新老婆！图鉴已收集 {unlocked[uid]} 位~"]
+                        [self._say("new_wife", 收集数=unlocked[uid])]
                         if uid in unlocked
                         else []
                     )
 
-                    text = f"{nick}，牛老婆成功！老婆已归你所有，恭喜恭喜~"
+                    text = self._say(
+                        "ntr_success",
+                        昵称=nick,
+                        对方=victim_nick or "对方",
+                        **self._wife_values(img),
+                    )
                     if self.ntr_streak_penalty > 0:
-                        text += (
-                            f"\n你已连续 {streak + 1} 次牛到对方，成功率还会继续降低~"
+                        text += "\n" + (
+                            self._say("streak_more", 连续次数=streak + 1)
                             if streak
-                            else "\n下次再牛同一个人，成功率会降低哦~"
+                            else self._say("streak_first")
                         )
                     success = [Plain(text)]
                     if self.revenge_multiplier > 0:
@@ -1135,7 +1148,7 @@ class WifePlugin(Star):
                         success = [
                             Plain(text + "\n"),
                             At(qq=tid),
-                            Plain(" 你的老婆被牛走了！今天内发送「复仇」可以反击一次~"),
+                            Plain(" " + self._say("ntr_victim", 昵称=nick)),
                         ]
                     replies.append(self._plain(event.chain_result(success)))
                     if cancel_msg:
@@ -1149,9 +1162,9 @@ class WifePlugin(Star):
                     )
                 else:
                     remaining = self.ntr_max - rec["count"]
-                    fail = f"{nick}，很遗憾，牛失败了！你今天还可以再试{remaining}次~"
+                    fail = self._say("ntr_fail", 昵称=nick, 剩余次数=remaining)
                     if streak:
-                        fail += f"\n（你已连续 {streak} 次牛到对方，成功率降低了，换个人试试吧）"
+                        fail += "\n" + self._say("streak_fail", 连续次数=streak)
                     replies.append(event.plain_result(fail))
 
         for reply in replies:
@@ -1171,10 +1184,6 @@ class WifePlugin(Star):
 
     async def revenge_wife(self, event: AstrMessageEvent):
         """复仇：对今天牛走自己老婆的人反击一次，成功率加倍，不消耗牛老婆次数"""
-        # 「复仇」是常用词的开头（如「复仇者联盟」），只响应单独的指令，避免闲聊误触发
-        if self._command_arg(event, "复仇"):
-            return
-
         gid = str(event.message_obj.group_id)
         uid = str(event.get_sender_id())
         nick = event.get_sender_name()
@@ -1193,28 +1202,21 @@ class WifePlugin(Star):
             cfg = self.load_group_config(gid)
 
             if self.revenge_multiplier <= 0:
-                replies.append(event.plain_result("复仇功能没有开启哦~"))
+                replies.append(event.plain_result(self._say("revenge_off")))
             elif not self.ntr_statuses.get(gid, True):
-                replies.append(
-                    event.plain_result("牛老婆功能还没开启哦，请联系管理员开启~")
-                )
+                replies.append(event.plain_result(self._say("ntr_off")))
             elif not foes:
                 replies.append(
-                    event.plain_result(f"{nick}，今天没有人牛走你的老婆，无仇可报哦~")
+                    event.plain_result(self._say("revenge_none", 昵称=nick))
                 )
             elif tid not in foes:
                 replies.append(
-                    event.plain_result(
-                        f"{nick}，对方今天没有牛走过你的老婆，"
-                        "直接发送「复仇」就能找到仇人哦~"
-                    )
+                    event.plain_result(self._say("revenge_wrong_target", 昵称=nick))
                 )
             elif not has_today_wife(cfg, tid, today):
                 # 对方手里没有老婆时不消耗机会
                 replies.append(
-                    event.plain_result(
-                        f"{nick}，对方现在没有老婆，这笔账先记着，等 TA 有老婆了再来~"
-                    )
+                    event.plain_result(self._say("revenge_no_wife", 昵称=nick))
                 )
             else:
                 # 每笔账只能复仇一次，成败都销账
@@ -1244,7 +1246,7 @@ class WifePlugin(Star):
                         end_streak=(tid, uid),
                     )
                     notes = (
-                        [f"🆕 新老婆！图鉴已收集 {unlocked[uid]} 位~"]
+                        [self._say("new_wife", 收集数=unlocked[uid])]
                         if uid in unlocked
                         else []
                     )
@@ -1254,7 +1256,9 @@ class WifePlugin(Star):
                         else "对方现在的老婆归你了"
                     )
                     replies.append(
-                        event.plain_result(f"{nick}，复仇成功！{outcome}，这下扯平啦~")
+                        event.plain_result(
+                            self._say("revenge_success", 昵称=nick, 结果=outcome)
+                        )
                     )
                     if cancel_msg:
                         replies.append(event.plain_result(cancel_msg))
@@ -1267,9 +1271,7 @@ class WifePlugin(Star):
                     )
                 else:
                     replies.append(
-                        event.plain_result(
-                            f"{nick}，复仇失败了……这次机会已经用掉啦，下次看好老婆吧~"
-                        )
+                        event.plain_result(self._say("revenge_fail", 昵称=nick))
                     )
 
         for reply in replies:
@@ -1281,7 +1283,7 @@ class WifePlugin(Star):
         nick = event.get_sender_name()
 
         if uid not in self.admins:
-            yield event.plain_result(f"{nick}，你没有权限操作哦~")
+            yield event.plain_result(self._say("no_permission", 昵称=nick))
             return
 
         gid = str(event.message_obj.group_id)
@@ -1291,7 +1293,7 @@ class WifePlugin(Star):
             self.save_ntr_statuses()
 
         state = "开启" if new_status else "关闭"
-        yield event.plain_result(f"{nick}，NTR已{state}")
+        yield event.plain_result(self._say("ntr_switched", 昵称=nick, 状态=state))
 
     # ==================== 换老婆相关 ====================
 
@@ -1312,21 +1314,24 @@ class WifePlugin(Star):
             if rec["date"] == today and rec["count"] >= self.change_max_per_day:
                 replies.append(
                     event.plain_result(
-                        f"{nick}，你今天已经换了{self.change_max_per_day}次老婆啦，明天再来吧~"
+                        self._say(
+                            "change_limit", 昵称=nick, 上限=self.change_max_per_day
+                        )
                     )
                 )
             elif not has_today_wife(cfg, uid, today):
                 replies.append(
-                    event.plain_result(f"{nick}，你今天还没有老婆，先去抽一个再来换吧~")
+                    event.plain_result(self._say("change_no_wife", 昵称=nick))
                 )
             else:
-                # 先抽到新老婆再替换；抽取失败时老婆和次数都保持不动
-                img = await self._fetch_wife_image()
+                # 先抽到新老婆再替换；抽取失败时老婆和次数都保持不动。
+                # 不会再抽到现在这位，否则白白消耗一次次数
+                img = await self._fetch_wife_image(
+                    exclude_key=wife_key(cfg[uid].get("img"))
+                )
                 if not img:
                     replies.append(
-                        event.plain_result(
-                            "抱歉，新老婆获取失败了，本次更换未生效，请稍后再试~"
-                        )
+                        event.plain_result(self._say("change_fetch_fail"))
                     )
                 else:
                     cfg[uid] = {"img": img, "date": today, "owner": nick}
@@ -1377,24 +1382,36 @@ class WifePlugin(Star):
                 if tid in grp:
                     del grp[tid]
                     self.save_records()
-            yield event.chain_result(
-                [Plain("管理员操作：已重置"), At(qq=tid), Plain(f"的{label}次数。")]
-            )
+            yield event.chain_result(self._say_at("reset_admin", tid, 功能=label))
             return
 
         # 限额检查与自增在同一临界区内完成
         replies = []
-        do_ban = False
+        failed = False
         async with self.get_group_lock(gid):
             grp_reset = self.records["reset"].setdefault(gid, {})
             rec = grp_reset.get(uid, {"date": today, "count": 0})
             if rec.get("date") != today:
                 rec = {"date": today, "count": 0}
 
+            # 要重置的那个人今天已经用掉的次数
+            target_rec = self.records[category].get(gid, {}).get(tid) or {}
+            used = target_rec.get("count", 0) if target_rec.get("date") == today else 0
+
             if rec["count"] >= self.reset_max_uses_per_day:
                 replies.append(
                     event.plain_result(
-                        f"{nick}，你今天已经用完{self.reset_max_uses_per_day}次重置机会啦，明天再来吧~"
+                        self._say(
+                            "reset_limit", 昵称=nick, 上限=self.reset_max_uses_per_day
+                        )
+                    )
+                )
+            elif not used:
+                # 没有次数可重置时不消耗机会，也不冒被禁言的风险
+                who = "你" if tid == uid else "对方"
+                replies.append(
+                    event.plain_result(
+                        self._say("reset_no_need", 昵称=nick, 对象=who, 功能=label)
                     )
                 )
             else:
@@ -1405,32 +1422,50 @@ class WifePlugin(Star):
                     self.records[category].setdefault(gid, {}).pop(tid, None)
                     replies.append(
                         event.chain_result(
-                            [Plain("已重置"), At(qq=tid), Plain(f"的{label}次数。")]
+                            self._say_at("reset_success", tid, 功能=label)
                         )
                     )
                 else:
-                    do_ban = True
-                    replies.append(
-                        event.plain_result(
-                            f"{nick}，重置{short}失败，被禁言{self.reset_mute_duration}秒，下次记得再接再厉哦~"
-                        )
-                    )
+                    failed = True
 
                 # 自增与可能的删除合并为一次落盘
                 self.save_records()
 
-        if do_ban:
-            try:
-                await event.bot.set_group_ban(
-                    group_id=int(gid),
-                    user_id=int(uid),
-                    duration=self.reset_mute_duration,
+        if failed:
+            # 禁言放在锁外；提示按实际结果说，不把没禁成的说成禁言了
+            duration = self.reset_mute_duration
+            if duration <= 0:
+                key = "reset_fail"
+            elif await self._mute(event, gid, uid, duration):
+                key = "reset_fail_muted"
+            else:
+                key = "reset_fail_unmuted"
+            replies.append(
+                event.plain_result(
+                    self._say(key, 昵称=nick, 功能=label, 简称=short, 秒数=duration)
                 )
-            except Exception:
-                pass
+            )
 
         for reply in replies:
             yield reply
+
+    @staticmethod
+    async def _mute(event: AstrMessageEvent, gid: str, uid: str, duration: int) -> bool:
+        """禁言群成员，返回是否成功
+
+        机器人不是群管理员、对方是群主或管理员、平台不支持禁言时都会失败，只记日志。
+        """
+        try:
+            await event.bot.set_group_ban(
+                group_id=int(gid), user_id=int(uid), duration=duration
+            )
+            return True
+        except Exception:
+            logger.warning(
+                f"群 {gid} 禁言 {uid} 失败：机器人可能不是群管理员，或对方是群主 / 管理员",
+                exc_info=True,
+            )
+            return False
 
     async def reset_ntr(self, event: AstrMessageEvent):
         """重置牛老婆次数"""
@@ -1472,13 +1507,13 @@ class WifePlugin(Star):
             if rec_lim["count"] - refundable >= self.swap_max_per_day:
                 replies.append(
                     event.plain_result(
-                        f"{nick}，你今天已经发起了{self.swap_max_per_day}次交换请求啦，明天再来吧~"
+                        self._say("swap_limit", 昵称=nick, 上限=self.swap_max_per_day)
                     )
                 )
             elif not tid or tid == uid:
                 # 次数未用完，再校验是否@了交换对象（保持原版校验顺序）
                 replies.append(
-                    event.plain_result(f"{nick}，请在命令后@你想交换的对象哦~")
+                    event.plain_result(self._say("swap_no_target", 昵称=nick))
                 )
             else:
                 cfg = self.load_group_config(gid)
@@ -1491,17 +1526,15 @@ class WifePlugin(Star):
                 if no_wife_who:
                     replies.append(
                         event.plain_result(
-                            f"{no_wife_who}，今天还没有老婆，无法进行交换哦~"
+                            self._say("swap_no_wife", 对象=no_wife_who)
                         )
                     )
                 else:
                     cancel_note = None
                     if old_req is not None:
                         rec_lim["count"] -= refundable
-                        cancel_note = (
-                            "已自动取消你之前发起的交换请求并返还次数~"
-                            if refundable
-                            else "已自动取消你之前发起的交换请求~"
+                        cancel_note = self._say(
+                            "swap_replaced_refund" if refundable else "swap_replaced"
                         )
 
                     rec_lim["count"] += 1
@@ -1518,13 +1551,7 @@ class WifePlugin(Star):
                         replies.append(event.plain_result(cancel_note))
                     replies.append(
                         event.chain_result(
-                            [
-                                Plain(f"{nick} 想和 "),
-                                At(qq=tid),
-                                Plain(
-                                    ' 交换老婆啦！请对方用"同意交换 @发起者"或"拒绝交换 @发起者"来回应~'
-                                ),
-                            ]
+                            self._say_at("swap_request", tid, 昵称=nick)
                         )
                     )
 
@@ -1548,14 +1575,10 @@ class WifePlugin(Star):
                 # 跨天后的陈旧请求视为已过期（定时清理在每日零点执行，此处兜底）
                 del grp[uid]
                 self.save_swap_requests()
-                replies.append(
-                    event.plain_result("该交换请求已过期，请重新发起交换吧~")
-                )
+                replies.append(event.plain_result(self._say("swap_expired")))
             elif not rec or rec.get("target") != tid:
                 replies.append(
-                    event.plain_result(
-                        f'{nick}，请在命令后@发起者，或用"查看交换请求"命令查看当前请求哦~'
-                    )
+                    event.plain_result(self._say("swap_no_request", 昵称=nick))
                 )
             else:
                 cfg = self.load_group_config(gid)
@@ -1566,11 +1589,7 @@ class WifePlugin(Star):
                 ):
                     del grp[uid]
                     self.save_swap_requests()
-                    replies.append(
-                        event.plain_result(
-                            "交换失败，有一方的老婆已经发生变化，请重新发起交换吧~"
-                        )
-                    )
+                    replies.append(event.plain_result(self._say("swap_changed")))
                 else:
                     # 仅交换图片标识，各自保留昵称与日期
                     cfg[uid]["img"], cfg[tid]["img"] = cfg[tid]["img"], cfg[uid]["img"]
@@ -1588,12 +1607,12 @@ class WifePlugin(Star):
                         today,
                         unlocks=[(x, names[x], cfg[x]["img"]) for x in (uid, tid)],
                     )
-                    success_msg = "交换成功！你们的老婆已经互换啦，祝幸福~"
+                    success_msg = self._say("swap_success")
                     if unlocked:
                         shown = "、".join(
                             str(names[x] or "对方") for x in (uid, tid) if x in unlocked
                         )
-                        success_msg += f"\n🆕 {shown} 的图鉴解锁了新老婆~"
+                        success_msg += "\n" + self._say("swap_unlock", 群友=shown)
 
                     replies.append(event.plain_result(success_msg))
                     if cancel_msg:
@@ -1619,21 +1638,17 @@ class WifePlugin(Star):
                 # 跨天后的陈旧请求视为已过期（定时清理在每日零点执行，此处兜底）
                 del grp[uid]
                 self.save_swap_requests()
-                replies.append(event.plain_result("该交换请求已过期，无需拒绝啦~"))
+                replies.append(
+                    event.plain_result(self._say("swap_expired_reject"))
+                )
             elif not rec or rec.get("target") != tid:
                 replies.append(
-                    event.plain_result(
-                        f'{nick}，请在命令后@发起者，或用"查看交换请求"命令查看当前请求哦~'
-                    )
+                    event.plain_result(self._say("swap_no_request", 昵称=nick))
                 )
             else:
                 del grp[uid]
                 self.save_swap_requests()
-                replies.append(
-                    event.chain_result(
-                        [At(qq=uid), Plain("，对方婉拒了你的交换请求，下次加油吧~")]
-                    )
-                )
+                replies.append(event.chain_result(self._say_at("swap_rejected", uid)))
 
         for reply in replies:
             yield reply
@@ -1657,7 +1672,7 @@ class WifePlugin(Star):
         received_from = [uid for uid, rec in grp.items() if rec.get("target") == me]
 
         if not sent_targets and not received_from:
-            yield event.plain_result("你当前没有任何交换请求哦~")
+            yield event.plain_result(self._say("swap_none"))
             return
 
         parts = []
@@ -1704,18 +1719,158 @@ class WifePlugin(Star):
         self.save_swap_requests()
         self.save_records()
 
-        return f"已自动取消 {len(to_cancel)} 条相关的交换请求并返还次数~"
+        return self._say("swap_cancelled", 数量=len(to_cancel))
+
+    # ==================== 图鉴清理 ====================
+
+    async def clean_gallery(self, event: AstrMessageEvent):
+        """清理图鉴（仅管理员）：处理本群图鉴里对不上图片列表的旧记录
+
+        图床给图片改名或删图之后，图鉴里按旧名字记下的角色会一直留着。
+        不带参数只预览要改什么；带「确认」时，只有和最近一次预览完全相同的方案才会执行，
+        没预览过、预览已过期或图片列表在这期间变了，都改为再预览一次。执行前备份图鉴文件。
+        """
+        if str(event.get_sender_id()) not in self.admins:
+            yield event.plain_result(
+                self._say("no_permission", 昵称=event.get_sender_name())
+            )
+            return
+
+        gid = str(event.message_obj.group_id)
+        arg = self._command_arg(event, "清理图鉴").strip(TRAILING_PUNCT)
+        confirmed = arg == CONFIRM_WORD
+        # 以现在能拿到的图片列表为准；拿不到列表时无从判断，什么都不做
+        pool_keys = {wife_key(img) for img in await self._load_wife_pool()} - {""}
+        if not pool_keys:
+            yield event.plain_result(
+                "拿不到图片列表，没法判断哪些是旧记录，请稍后再试~"
+            )
+            return
+
+        path = os.path.join(self.profile_dir, f"{gid}.json")
+        # preview=预览 unseen=要求确认但没有可用的预览 changed=方案和预览时不同 done=已执行
+        state = "preview"
+        backup = ""
+        async with self.get_group_lock(gid):
+            try:
+                profiles = self.load_group_profiles(gid, strict=True)
+                plan = plan_gallery_cleanup(profiles, pool_keys)
+                seen = self._cleanup_previews.pop(gid, None)
+                if plan["stale"]:
+                    scheme = (plan["rename"], plan["remove"])
+                    now = time.monotonic()
+                    fresh = seen is not None and now - seen[1] <= CLEANUP_CONFIRM_SECONDS
+                    if confirmed and fresh and seen[0] == scheme:
+                        # 先备份再改；备份或保存失败时图鉴文件保持原样
+                        backup = backup_file(path, self.tz)
+                        apply_gallery_cleanup(profiles, plan)
+                        self.save_group_profiles(gid, profiles)
+                        state = "done"
+                    else:
+                        if confirmed:
+                            state = "changed" if fresh else "unseen"
+                        self._cleanup_previews[gid] = (scheme, now)
+            except Exception:
+                logger.error(f"清理群 {gid} 的图鉴失败", exc_info=True)
+                plan = None
+
+        if plan is None:
+            yield event.plain_result(
+                "图鉴清理失败了，图鉴没有被改动，详细原因请看日志~"
+            )
+            return
+        if plan["stale"]:
+            # 群里的回复只举几个例子，完整的清单写进日志，方便执行前逐条核对
+            logger.info(
+                f"群 {gid} 图鉴清理{'已执行' if state == 'done' else '预览'}："
+                f"改名 {plan['renamed']} 条 {plan['rename']}"
+                f"（其中按角色名认出的：{plan['guessed']}）；"
+                f"删除 {plan['removed']} 条 {plan['remove']}"
+                + (f"；备份在 {backup}" if backup else "")
+            )
+        report = self._cleanup_report(
+            plan, len(pool_keys), state, f"profile/{os.path.basename(backup)}"
+        )
+        yield self._plain(event.plain_result(report))
+
+    @staticmethod
+    def _cleanup_report(plan: dict, pool_size: int, state: str, backup: str) -> str:
+        """图鉴清理的预览或结果；state 的取值见 clean_gallery"""
+        if not plan["total"]:
+            return "本群还没有图鉴记录，不需要清理~"
+        if not plan["stale"]:
+            return (
+                f"本群图鉴的 {plan['total']} 条记录都能在图片列表里找到，"
+                "没有需要清理的旧记录~"
+            )
+
+        def examples(keys) -> str:
+            names = [
+                f"{format_wife(key)} → {format_wife(plan['rename'][key])}"
+                if key in plan["rename"]
+                else format_wife(key)
+                for key in keys
+            ]
+            shown = "、".join(names[:CLEANUP_EXAMPLES])
+            more = len(names) > CLEANUP_EXAMPLES
+            return shown + (f" 等 {len(names)} 位角色" if more else "")
+
+        minutes = CLEANUP_CONFIRM_SECONDS // 60
+        if state == "done":
+            lines = [
+                f"【图鉴清理完成】处理了 {plan['stale']} 条旧记录，"
+                f"涉及 {plan['users']} 人："
+            ]
+        else:
+            lines = ["【图鉴清理预览】"]
+            if state == "unseen":
+                lines.append(
+                    f"还没有预览过，或者上次预览已经超过 {minutes} 分钟，这次先不执行，请核对："
+                )
+            elif state == "changed":
+                lines.append("要处理的内容和上次预览时不一样了，这次先不执行，请重新核对：")
+            lines.append(
+                f"图片列表共 {pool_size} 位角色，本群图鉴 {plan['total']} 条记录里"
+                f"有 {plan['stale']} 条对不上，涉及 {plan['users']} 人："
+            )
+        guessed = set(plan["guessed"])
+        exact = [key for key in plan["rename"] if key not in guessed]
+        if exact:
+            count = plan["renamed"] - plan["renamed_guess"]
+            lines.append(f"· 写法变了 {count} 条，改成新名字：{examples(exact)}")
+        if guessed:
+            lines.append(
+                f"· 作品改名 {plan['renamed_guess']} 条，按角色名认出，改成新名字"
+                f"（请留意是不是同一个角色）：{examples(plan['guessed'])}"
+            )
+        if plan["remove"]:
+            lines.append(
+                f"· 删除 {plan['removed']} 条，图片列表里已经没有：{examples(plan['remove'])}"
+            )
+        if state == "done":
+            lines.append(f"清理前的图鉴已备份为数据目录下的 {backup}")
+        else:
+            if plan["stale"] * 2 > plan["total"]:
+                lines.append(
+                    "⚠️ 超过一半的记录都对不上，请先确认图片列表地址和本地图库没有配错"
+                )
+            lines.append(
+                f"完整清单见日志。确认无误后在 {minutes} 分钟内发送"
+                f"「清理图鉴 {CONFIRM_WORD}」执行，执行前会自动备份图鉴文件"
+            )
+        return "\n".join(lines)
 
     # ==================== 定时清理 ====================
 
     async def _daily_cleanup_loop(self):
-        """每天零点清理跨天失效的数据：过期交换请求与历史次数记录"""
+        """每天零点清理跨天失效的数据：过期交换请求、历史次数记录，以及用不上的缩略图"""
         while True:
             try:
                 # 多等一分钟，避免时钟误差导致在日期变更前执行
                 await asyncio.sleep(seconds_until_next_midnight(self.tz) + 60)
                 await self._cleanup_expired_swap_requests()
                 await self._cleanup_expired_records()
+                await self._prune_thumbs()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1745,6 +1900,25 @@ class WifePlugin(Star):
                     changed = True
         if changed:
             self.save_records()
+
+    async def _prune_thumbs(self):
+        """删掉图片列表里已经没有的图片留下的缩略图缓存
+
+        图床改名、删图，或本地图库里的图片被替换之后，旧的缩略图不会再被用到。
+        只看已有的列表缓存，不为这件事发网络请求；拿不到列表时不动缓存。
+        """
+        pool = await self._load_wife_pool(refresh=False)
+        if not pool:
+            return
+
+        def prune() -> int:
+            return self.thumbs.prune(
+                {img: self._local_image_path(img) for img in pool}
+            )
+
+        removed = await asyncio.to_thread(prune)
+        if removed:
+            logger.info(f"已清理 {removed} 张不再使用的老婆缩略图")
 
     async def terminate(self):
         """插件卸载时停止后台任务"""

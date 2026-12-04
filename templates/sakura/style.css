@@ -1,0 +1,132 @@
+/* 和风樱花：和纸底色配青海波纹样，朱红印章、宋体标题和飘落的花瓣 */
+body {
+  --a1: #d9617a; --tint: rgba(217, 97, 122, .12);
+  --ink: #3b2f2f; --mute: #9a8a72; --line: #dcc9a6; --paper: #fffdf8;
+  --red: #c8402f; --gold: #b8944a;
+  --serif: "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  color: var(--ink);
+  font-family: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC",
+    "Source Han Sans SC", "Microsoft YaHei", "WenQuanYi Micro Hei", sans-serif;
+}
+body.accent-violet { --a1: #7a5ea8; --tint: rgba(122, 94, 168, .12); }
+body.accent-gold { --a1: #b5791f; --tint: rgba(181, 121, 31, .13); }
+body.accent-sky { --a1: #3f7fa6; --tint: rgba(63, 127, 166, .12); }
+body.accent-peach { --a1: #c8402f; --tint: rgba(200, 64, 47, .1); }
+
+/* 青海波：同心半圆交错排列 */
+.card {
+  --p: #fbf4e8; --l: #f0e2c9;
+  padding: 46px 34px 30px;
+  background-color: var(--p);
+  background-image:
+    radial-gradient(circle at 100% 150%, var(--p) 24%, var(--l) 24%, var(--l) 28%, var(--p) 28%, var(--p) 36%, var(--l) 36%, var(--l) 40%, transparent 40%, transparent),
+    radial-gradient(circle at 0 150%, var(--p) 24%, var(--l) 24%, var(--l) 28%, var(--p) 28%, var(--p) 36%, var(--l) 36%, var(--l) 40%, transparent 40%, transparent),
+    radial-gradient(circle at 50% 100%, var(--l) 10%, var(--p) 10%, var(--p) 23%, var(--l) 23%, var(--l) 30%, var(--p) 30%, var(--p) 43%, var(--l) 43%, var(--l) 50%, var(--p) 50%, var(--p) 63%, var(--l) 63%, var(--l) 71%, transparent 71%, transparent),
+    radial-gradient(circle at 100% 50%, var(--l) 5%, var(--p) 5%, var(--p) 15%, var(--l) 15%, var(--l) 20%, var(--p) 20%, var(--p) 29%, var(--l) 29%, var(--l) 34%, var(--p) 34%, var(--p) 44%, var(--l) 44%, var(--l) 49%, transparent 49%, transparent),
+    radial-gradient(circle at 0 50%, var(--l) 5%, var(--p) 5%, var(--p) 15%, var(--l) 15%, var(--l) 20%, var(--p) 20%, var(--p) 29%, var(--l) 29%, var(--l) 34%, var(--p) 34%, var(--p) 44%, var(--l) 44%, var(--l) 49%, transparent 49%, transparent);
+  background-size: 80px 40px;
+}
+/* 双线边框 */
+.card::before, .card::after { content: ""; position: absolute; z-index: 0; pointer-events: none; }
+.card::before { inset: 12px; border: 2px solid var(--a1); opacity: .75; }
+.card::after { inset: 18px; border: 1px solid var(--a1); opacity: .45; }
+
+/* 红日与花瓣 */
+.deco-sun { top: 30px; right: 40px; width: 150px; height: 150px; border-radius: 50%; background: radial-gradient(circle at 40% 35%, #f6b8a9, #e98f7d); opacity: .42; }
+.deco-f1 { top: 46px; left: 42px; width: 62px; height: 62px; color: #f3a9b9; opacity: .8; transform: rotate(-12deg); }
+.deco-f2 { top: 112px; left: 104px; width: 30px; height: 30px; color: #f6c1cc; opacity: .85; }
+.deco-f3 { bottom: 64px; right: 34px; width: 74px; height: 74px; color: #f3a9b9; opacity: .5; transform: rotate(24deg); }
+.deco-p1 { top: 150px; right: 70px; width: 20px; height: 20px; color: #f09db0; opacity: .8; transform: rotate(40deg); }
+.deco-p2 { top: 210px; left: 30px; width: 16px; height: 16px; color: #f09db0; opacity: .7; transform: rotate(-30deg); }
+.deco-p3 { bottom: 190px; left: 26px; width: 22px; height: 22px; color: #f6c1cc; opacity: .75; transform: rotate(70deg); }
+.deco-p4 { bottom: 120px; right: 120px; width: 15px; height: 15px; color: #f09db0; opacity: .6; transform: rotate(-55deg); }
+
+/* 标题 */
+.kicker {
+  padding: 5px 26px; letter-spacing: 5px;
+  background: var(--a1); color: #fff;
+  clip-path: polygon(0 0, 100% 0, calc(100% - 12px) 50%, 100% 100%, 0 100%, 12px 50%);
+}
+.title { font-family: var(--serif); letter-spacing: 6px; color: var(--ink); text-shadow: 3px 3px 0 var(--tint); }
+.subtitle { color: var(--mute); }
+.hearts { margin-top: 8px; color: #f09db0; }
+.hearts svg.ic:nth-child(2) { color: var(--a1); }
+
+/* 面板：上沿一条色带 */
+.panel {
+  border: 1px solid var(--line); border-top: 5px solid var(--a1); border-radius: 3px;
+  background: rgba(255, 253, 248, .9);
+  box-shadow: 5px 5px 0 rgba(150, 115, 60, .13);
+}
+
+/* 收集进度 */
+.prog-label, .prog-total { color: var(--mute); }
+.prog-count { font-family: var(--serif); color: var(--a1); }
+.prog-pct { border: 1px solid var(--a1); border-radius: 2px; color: var(--a1); }
+.prog-track { height: 16px; margin-top: 14px; border: 1px solid var(--line); border-radius: 2px; background: #f4ead6; }
+.prog-fill { border-radius: 1px; background: var(--a1); }
+.prog-fill svg.ic { right: -15px; color: #f3a9b9; stroke: var(--paper); stroke-width: 1.2px; }
+
+/* 数据小标签 */
+.chip { border: 1px solid var(--line); border-radius: 2px; background: var(--tint); color: var(--mute); }
+.chip b { font-family: var(--serif); color: var(--a1); }
+.tags-title { color: var(--mute); }
+.tag { border: 1px solid var(--a1); border-radius: 2px; background: var(--paper); color: var(--ink); }
+.tag b { color: var(--a1); }
+
+/* 分区标题 */
+.sec-title svg.ic { color: #f09db0; }
+.sec-title .t { font-family: var(--serif); letter-spacing: 3px; color: var(--ink); }
+.sec-title .line { border-top: 1px solid var(--gold); box-shadow: 0 3px 0 -2px var(--gold); opacity: .7; }
+.sec-title .note { border: 1px solid var(--line); border-radius: 2px; background: var(--paper); color: var(--mute); }
+.empty { border: 1px dashed var(--line); border-radius: 3px; background: rgba(255, 253, 248, .8); color: var(--mute); }
+
+/* 老婆卡片：像一枚书签 */
+.wife { border: 1px solid var(--line); border-radius: 3px; background: var(--paper); box-shadow: 3px 3px 0 rgba(150, 115, 60, .14); }
+.pic { border-radius: 2px; background: linear-gradient(150deg, #f6ead7, #fbf4e8); }
+.pic .ph { font-family: var(--serif); color: var(--a1); opacity: .45; }
+.pic .badge { left: 0; bottom: 6px; padding: 1px 9px 1px 7px; border-radius: 0 2px 2px 0; background: var(--a1); color: #fff; }
+/* 朱印 */
+.pic .mark {
+  width: 36px; height: 36px; border: 2px solid var(--paper); border-radius: 5px;
+  background: var(--red); box-shadow: 0 0 0 1.5px var(--red);
+  font-family: var(--serif); color: #fff; transform: rotate(-8deg);
+}
+.wife .name { font-family: var(--serif); color: var(--ink); }
+.wife .src { color: var(--mute); }
+.wife .foot { color: var(--a1); }
+
+/* 排行 */
+.row { padding: 8px 18px 8px 8px; border: 1px solid var(--line); border-left: 5px solid var(--a1); border-radius: 3px; background: var(--paper); box-shadow: 3px 3px 0 rgba(150, 115, 60, .12); }
+.row .no { border: 2px solid var(--a1); border-radius: 5px; font-family: var(--serif); color: var(--a1); }
+.row.top1 .no { border-color: var(--red); background: var(--red); color: #fff; transform: rotate(-6deg); }
+.row.top2 .no { border-color: var(--ink); background: var(--ink); color: #fff; }
+.row.top3 .no { border-color: var(--gold); background: var(--gold); color: #fff; }
+.row .crown { display: none; }
+.row .bar { height: 8px; background: #f1e6d0; }
+.row .bar i { background: var(--a1); }
+.row .val { color: var(--mute); }
+.row .val b { font-family: var(--serif); color: var(--a1); }
+
+/* 奖牌小标签 */
+.medal { border: 1px solid var(--line); border-radius: 3px; background: var(--paper); box-shadow: 3px 3px 0 rgba(150, 115, 60, .12); }
+.medal .no { border: 2px solid var(--a1); border-radius: 4px; font-family: var(--serif); color: var(--a1); }
+.medal.top1 .no { border-color: var(--red); background: var(--red); color: #fff; }
+.medal.top2 .no { border-color: var(--ink); background: var(--ink); color: #fff; }
+.medal.top3 .no { border-color: var(--gold); background: var(--gold); color: #fff; }
+.medal b { color: var(--a1); }
+
+/* 发指令的人自己 */
+.you { border-radius: 2px; background: var(--red); font-family: var(--serif); color: #fff; }
+.row.me, .medal.me, .wife.mine { border-color: var(--red); box-shadow: inset 0 0 0 2px var(--red), 3px 3px 0 rgba(150, 115, 60, .12); }
+.row .note { color: var(--mute); }
+
+/* 帮助 */
+.cmdrow { border-bottom: 1px dashed var(--line); }
+.cmd { border-radius: 2px; background: var(--a1); color: #fff; letter-spacing: 1px; }
+.args { color: var(--mute); }
+
+/* 页脚 */
+.foot-lines { color: var(--a1); }
+.brand { color: var(--mute); }
+.brand svg.ic { color: #f09db0; }

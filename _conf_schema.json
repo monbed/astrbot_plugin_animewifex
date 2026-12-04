@@ -3,7 +3,7 @@
         "description": "管理员用户 ID 列表",
         "type": "list",
         "default": [],
-        "hint": "拥有管理员命令权限（切换NTR开关、无条件重置他人次数）的用户 ID（QQ号），每行一个",
+        "hint": "拥有管理员命令权限（切换NTR开关、无条件重置别人或自己的次数）的用户 ID（QQ号），每行一个。只认这个列表，与 AstrBot 自身的管理员设置无关",
         "items": {
             "type": "string"
         }
@@ -11,8 +11,106 @@
     "need_prefix": {
         "description": "启用触发前缀",
         "type": "bool",
-        "hint": "启用后需要前缀来触发指令",
+        "hint": "启用后要先唤醒机器人（@机器人或带唤醒前缀）才会响应指令。无论是否启用，指令都必须是整句话：例如「抽老婆」「抽老婆！」会触发，「抽老婆了吗」不会",
         "default": false
+    },
+    "render_mode": {
+        "description": "列表类回复的展示方式",
+        "type": "string",
+        "default": "image",
+        "options": ["image", "text"],
+        "labels": ["图片", "文字"],
+        "hint": "对「老婆帮助」「群老婆」「老婆图鉴」「群老婆图鉴」「老婆排行」生效。图片模式通过 AstrBot 的文转图服务渲染成卡片，渲染失败或超时会自动改发文字；文字模式不依赖该服务，响应更快"
+    },
+    "render_text_commands": {
+        "description": "始终发文字的指令",
+        "type": "list",
+        "default": [],
+        "options": ["老婆帮助", "群老婆", "老婆图鉴", "群老婆图鉴", "老婆排行"],
+        "hint": "展示方式选「图片」时，这里勾选的指令仍然发文字，其余的发图片。展示方式选「文字」时这一项不起作用"
+    },
+    "card_template": {
+        "description": "图片卡片的模板",
+        "type": "string",
+        "default": "sweet",
+        "options": ["sweet", "starry", "sakura", "manga", "random"],
+        "labels": ["甜心粉彩", "星空夜色", "和风樱花", "黑白漫画", "每次随机"],
+        "hint": "图片模式下卡片的样式，效果图见 README。选「每次随机」时每次出图从下面的随机模板池里抽一套"
+    },
+    "random_templates": {
+        "description": "随机模板池",
+        "type": "list",
+        "default": ["sweet", "starry", "sakura", "manga"],
+        "options": ["sweet", "starry", "sakura", "manga"],
+        "labels": ["甜心粉彩", "星空夜色", "和风樱花", "黑白漫画"],
+        "hint": "只在模板选了「每次随机」时生效：每次出图从勾选的模板里随机抽一套。一个都不选等于全部参与"
+    },
+    "render_scale": {
+        "description": "图片清晰度",
+        "type": "string",
+        "default": "ultra",
+        "options": ["normal", "high", "ultra"],
+        "labels": ["普通（宽 720 像素）", "高清（宽 936 像素）", "超清（宽 1296 像素）"],
+        "hint": "清晰度越高文字越清楚，图片也越大、发送越慢。群老婆、图鉴这类长卡片嫌大可以降一档"
+    },
+    "render_image_type": {
+        "description": "图片格式",
+        "type": "string",
+        "default": "jpeg",
+        "options": ["jpeg", "png"],
+        "labels": ["JPEG（体积小）", "PNG（无损，体积大）"],
+        "hint": "带老婆缩略图的卡片用 PNG 会比 JPEG 大好几倍，一般保持 JPEG"
+    },
+    "render_jpeg_quality": {
+        "description": "JPEG 质量",
+        "type": "int",
+        "default": 90,
+        "slider": {"min": 1, "max": 100, "step": 1},
+        "hint": "取值范围 [1, 100]，越高越清晰、图片越大。图片格式选 PNG 时不使用这一项"
+    },
+    "render_timeout": {
+        "description": "图片渲染超时（秒）",
+        "type": "int",
+        "default": 40,
+        "hint": "取值范围 [10, 120]。等待文转图服务出图的最长时间，超时后这一次改发文字"
+    },
+    "render_send_mode": {
+        "description": "图片发送方式",
+        "type": "string",
+        "default": "file",
+        "options": ["file", "base64"],
+        "labels": ["本地文件", "Base64"],
+        "hint": "两种方式都由文转图服务直接回传图片，插件确认是有效图片后再发，不使用图片链接。本地文件：存到数据目录的 card 文件夹再按文件发送，十分钟后自动清理。Base64：不落盘，在内存里转成 Base64 发送。QQ（aiocqhttp）下两者效果相同，磁盘不可写或不想留文件时选 Base64"
+    },
+    "render_send_fallback": {
+        "description": "图片发送失败时改发文字",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后图片由插件直接发出，协议端报错（图片太大、发送超时等）时这一次改发文字。关闭后图片交给 AstrBot 统一发送，会带上全局的回复前缀、引用回复等设置，但发送失败时群里收不到任何内容"
+    },
+    "group_wives_max": {
+        "description": "群老婆最多显示的老婆数",
+        "type": "int",
+        "default": 30,
+        "hint": "取值范围 [4, 40]。「群老婆」一次最多列出多少位，超出的只在末尾提示数量；图片模式每行 4 位，数值越大图片越长"
+    },
+    "gallery_page_size": {
+        "description": "老婆图鉴每页数量",
+        "type": "int",
+        "default": 20,
+        "hint": "取值范围 [4, 40]。「老婆图鉴」每页显示多少位；图片模式每行 4 位"
+    },
+    "rank_top_n": {
+        "description": "综合排行每个榜的人数",
+        "type": "int",
+        "default": 5,
+        "hint": "取值范围 [3, 10]。「老婆排行」同时看三个榜时，每个榜显示前几名"
+    },
+    "rank_single_top_n": {
+        "description": "单个榜单的人数",
+        "type": "int",
+        "default": 10,
+        "hint": "取值范围 [3, 30]。「老婆排行 图鉴 / 牛王 / 苦主」只看一个榜时显示前几名"
     },
     "ntr_max": {
         "description": "每日可牛老婆次数",
@@ -66,13 +164,363 @@
         "description": "重置失败时禁言时长（秒）",
         "type": "int",
         "default": 300,
-        "hint": "重置失败后禁言时长，单位秒"
+        "hint": "重置失败后禁言时长，单位秒；设为 0 表示失败不禁言。机器人不是群管理员时禁言不会生效"
     },
     "clash_notice": {
         "description": "撞老婆播报",
         "type": "bool",
         "default": true,
         "hint": "抽老婆或换老婆时，如果今天已有群友拥有同一个角色，在结果里附带一句撞老婆提示"
+    },
+    "reply_texts": {
+        "description": "自定义回复文案",
+        "type": "object",
+        "hint": "改写主要回复的文字。花括号里的是占位符，发送时会换成实际内容，每一条能用哪些占位符见各自的说明，写了用不上的占位符会原样显示；清空某一条则恢复默认文案。次数用完、权限不足之类的提示在下面的「自定义提示文案」里改",
+        "items": {
+            "wife": {
+                "description": "展示老婆",
+                "type": "string",
+                "default": "{昵称}，你今天的老婆是{老婆}，请好好珍惜哦~",
+                "hint": "抽老婆、换老婆、牛到或复仇到老婆后，和老婆图片一起发出的那句话。占位符：{昵称}、{老婆}（有作品时是「来自《作品》的角色」，否则只有角色名）、{角色}、{作品}"
+            },
+            "query": {
+                "description": "查老婆",
+                "type": "string",
+                "default": "{昵称}的老婆是{老婆}，羡慕吗？",
+                "hint": "占位符：{昵称}（老婆的主人）、{老婆}、{角色}、{作品}"
+            },
+            "no_wife": {
+                "description": "查老婆时对方没有老婆",
+                "type": "string",
+                "default": "没有发现老婆的踪迹，快去抽一个试试吧~",
+                "hint": "没有占位符"
+            },
+            "new_wife": {
+                "description": "新老婆提示",
+                "type": "string",
+                "default": "🆕 新老婆！图鉴已收集 {收集数} 位~",
+                "hint": "第一次得到某个角色时附在老婆消息后面。占位符：{收集数}"
+            },
+            "clash": {
+                "description": "撞老婆提示",
+                "type": "string",
+                "default": "💥 撞老婆啦！{群友} 今天的老婆也是{角色}，要不要比比谁更爱她？",
+                "hint": "占位符：{群友}（今天也拥有这位角色的人）、{角色}"
+            },
+            "ntr_success": {
+                "description": "牛老婆成功",
+                "type": "string",
+                "default": "{昵称}，牛老婆成功！老婆已归你所有，恭喜恭喜~",
+                "hint": "占位符：{昵称}、{对方}（被牛的人）、{老婆}、{角色}、{作品}。后面关于成功率降低的提示会自动附上，那几句在「自定义提示文案」里改"
+            },
+            "ntr_fail": {
+                "description": "牛老婆失败",
+                "type": "string",
+                "default": "{昵称}，很遗憾，牛失败了！你今天还可以再试{剩余次数}次~",
+                "hint": "占位符：{昵称}、{剩余次数}"
+            },
+            "ntr_victim": {
+                "description": "提醒被牛的人",
+                "type": "string",
+                "default": "你的老婆被牛走了！今天内发送「复仇」可以反击一次~",
+                "hint": "牛老婆成功且开启了复仇时发出，前面会自动 @被牛的人。占位符：{昵称}（牛走老婆的人）"
+            },
+            "revenge_success": {
+                "description": "复仇成功",
+                "type": "string",
+                "default": "{昵称}，复仇成功！{结果}，这下扯平啦~",
+                "hint": "占位符：{昵称}、{结果}（「老婆夺回来啦」或「对方现在的老婆归你了」）"
+            },
+            "revenge_fail": {
+                "description": "复仇失败",
+                "type": "string",
+                "default": "{昵称}，复仇失败了……这次机会已经用掉啦，下次看好老婆吧~",
+                "hint": "占位符：{昵称}"
+            },
+            "swap_success": {
+                "description": "交换成功",
+                "type": "string",
+                "default": "交换成功！你们的老婆已经互换啦，祝幸福~",
+                "hint": "没有占位符"
+            }
+        }
+    },
+    "hint_texts": {
+        "description": "自定义提示文案",
+        "type": "object",
+        "hint": "改写次数用完、权限不足、条件不满足这类提示的文字，用法和上面的「自定义回复文案」一样：花括号里的是占位符，每一条能用哪些见各自的说明；清空某一条则恢复默认文案",
+        "items": {
+            "ntr_limit": {
+                "description": "牛老婆次数用完",
+                "type": "string",
+                "default": "{昵称}，你今天已经牛了{上限}次啦，明天再来吧~",
+                "hint": "占位符：{昵称}、{上限}"
+            },
+            "change_limit": {
+                "description": "换老婆次数用完",
+                "type": "string",
+                "default": "{昵称}，你今天已经换了{上限}次老婆啦，明天再来吧~",
+                "hint": "占位符：{昵称}、{上限}"
+            },
+            "swap_limit": {
+                "description": "交换请求次数用完",
+                "type": "string",
+                "default": "{昵称}，你今天已经发起了{上限}次交换请求啦，明天再来吧~",
+                "hint": "占位符：{昵称}、{上限}"
+            },
+            "reset_limit": {
+                "description": "重置机会用完",
+                "type": "string",
+                "default": "{昵称}，你今天已经用完{上限}次重置机会啦，明天再来吧~",
+                "hint": "占位符：{昵称}、{上限}"
+            },
+            "no_permission": {
+                "description": "权限不足",
+                "type": "string",
+                "default": "{昵称}，你没有权限操作哦~",
+                "hint": "不在「管理员用户 ID 列表」里的人使用管理员命令时。占位符：{昵称}"
+            },
+            "ntr_off": {
+                "description": "牛老婆功能未开启",
+                "type": "string",
+                "default": "牛老婆功能还没开启哦，请联系管理员开启~",
+                "hint": "本群的 NTR 开关关着时使用牛老婆或复仇。没有占位符"
+            },
+            "revenge_off": {
+                "description": "复仇功能未开启",
+                "type": "string",
+                "default": "复仇功能没有开启哦~",
+                "hint": "「复仇成功率倍率」设为 0 时使用复仇。没有占位符"
+            },
+            "ntr_switched": {
+                "description": "切换 NTR 开关",
+                "type": "string",
+                "default": "{昵称}，NTR已{状态}",
+                "hint": "占位符：{昵称}、{状态}（开启 / 关闭）"
+            },
+            "fetch_fail": {
+                "description": "抽老婆失败",
+                "type": "string",
+                "default": "抱歉，今天的老婆获取失败了，请稍后再试~",
+                "hint": "拿不到图片列表、抽不出老婆时。没有占位符"
+            },
+            "query_not_found": {
+                "description": "查老婆没找到这个昵称",
+                "type": "string",
+                "default": "今天的老婆记录里没有找到「{名字}」，试试直接@TA吧~",
+                "hint": "占位符：{名字}（指令后面写的昵称）"
+            },
+            "ntr_no_target": {
+                "description": "牛老婆没有指定对象",
+                "type": "string",
+                "default": "{昵称}，请@你想牛的对象，或输入完整的昵称哦~",
+                "hint": "占位符：{昵称}"
+            },
+            "ntr_self": {
+                "description": "牛老婆的对象是自己",
+                "type": "string",
+                "default": "{昵称}，不能牛自己呀，换个人试试吧~",
+                "hint": "占位符：{昵称}"
+            },
+            "ntr_no_wife": {
+                "description": "牛老婆时对方没有老婆",
+                "type": "string",
+                "default": "对方今天还没有老婆可牛哦~",
+                "hint": "没有占位符"
+            },
+            "streak_first": {
+                "description": "牛到某人后的提示",
+                "type": "string",
+                "default": "下次再牛同一个人，成功率会降低哦~",
+                "hint": "开启了「连续牛同一人的成功率递减」时，附在牛老婆成功的回复后面。没有占位符"
+            },
+            "streak_more": {
+                "description": "连续牛到同一人后的提示",
+                "type": "string",
+                "default": "你已连续 {连续次数} 次牛到对方，成功率还会继续降低~",
+                "hint": "同上，已经连续牛到对方不止一次时用这一条。占位符：{连续次数}"
+            },
+            "streak_fail": {
+                "description": "连续牛同一人失败的提示",
+                "type": "string",
+                "default": "（你已连续 {连续次数} 次牛到对方，成功率降低了，换个人试试吧）",
+                "hint": "此前连续牛到过对方、这次失败时，附在牛老婆失败的回复后面。占位符：{连续次数}"
+            },
+            "revenge_none": {
+                "description": "复仇时无仇可报",
+                "type": "string",
+                "default": "{昵称}，今天没有人牛走你的老婆，无仇可报哦~",
+                "hint": "占位符：{昵称}"
+            },
+            "revenge_wrong_target": {
+                "description": "复仇的对象没有牛过自己",
+                "type": "string",
+                "default": "{昵称}，对方今天没有牛走过你的老婆，直接发送「复仇」就能找到仇人哦~",
+                "hint": "占位符：{昵称}"
+            },
+            "revenge_no_wife": {
+                "description": "复仇时对方没有老婆",
+                "type": "string",
+                "default": "{昵称}，对方现在没有老婆，这笔账先记着，等 TA 有老婆了再来~",
+                "hint": "这种情况不消耗复仇机会。占位符：{昵称}"
+            },
+            "change_no_wife": {
+                "description": "换老婆时自己没有老婆",
+                "type": "string",
+                "default": "{昵称}，你今天还没有老婆，先去抽一个再来换吧~",
+                "hint": "占位符：{昵称}"
+            },
+            "change_fetch_fail": {
+                "description": "换老婆失败",
+                "type": "string",
+                "default": "抱歉，新老婆获取失败了，本次更换未生效，请稍后再试~",
+                "hint": "抽不出新老婆时，老婆和次数都保持不变。没有占位符"
+            },
+            "reset_no_need": {
+                "description": "不需要重置",
+                "type": "string",
+                "default": "{昵称}，{对象}今天还没有用过{功能}次数，不需要重置哦~",
+                "hint": "要重置的人今天还没用过次数时，不消耗重置机会。占位符：{昵称}、{对象}（你 / 对方）、{功能}（牛老婆 / 换老婆）"
+            },
+            "reset_success": {
+                "description": "重置成功",
+                "type": "string",
+                "default": "已重置{目标}的{功能}次数。",
+                "hint": "占位符：{目标}（这个位置会 @ 被重置的人，去掉就不 @）、{功能}（牛老婆 / 换老婆）"
+            },
+            "reset_admin": {
+                "description": "管理员重置",
+                "type": "string",
+                "default": "管理员操作：已重置{目标}的{功能}次数。",
+                "hint": "「管理员用户 ID 列表」里的人重置次数时。占位符：{目标}（这个位置会 @ 被重置的人，去掉就不 @）、{功能}"
+            },
+            "reset_fail": {
+                "description": "重置失败（不禁言）",
+                "type": "string",
+                "default": "{昵称}，重置{简称}失败了，下次记得再接再厉哦~",
+                "hint": "「重置失败时禁言时长」设为 0 时。占位符：{昵称}、{功能}、{简称}（牛 / 换）"
+            },
+            "reset_fail_muted": {
+                "description": "重置失败并被禁言",
+                "type": "string",
+                "default": "{昵称}，重置{简称}失败，被禁言{秒数}秒，下次记得再接再厉哦~",
+                "hint": "占位符：{昵称}、{功能}、{简称}（牛 / 换）、{秒数}"
+            },
+            "reset_fail_unmuted": {
+                "description": "重置失败但没禁成",
+                "type": "string",
+                "default": "{昵称}，重置{简称}失败了！本来要禁言{秒数}秒，这次没禁成，算你走运~",
+                "hint": "机器人不是群管理员，或对方是群主 / 管理员时。占位符：{昵称}、{功能}、{简称}、{秒数}"
+            },
+            "swap_no_target": {
+                "description": "交换老婆没有指定对象",
+                "type": "string",
+                "default": "{昵称}，请在命令后@你想交换的对象哦~",
+                "hint": "占位符：{昵称}"
+            },
+            "swap_no_wife": {
+                "description": "交换时有一方没有老婆",
+                "type": "string",
+                "default": "{对象}，今天还没有老婆，无法进行交换哦~",
+                "hint": "占位符：{对象}（发起者自己没有老婆时是 TA 的昵称，否则是「对方」）"
+            },
+            "swap_request": {
+                "description": "发起交换请求",
+                "type": "string",
+                "default": "{昵称} 想和 {目标} 交换老婆啦！请对方用\"同意交换 @发起者\"或\"拒绝交换 @发起者\"来回应~",
+                "hint": "占位符：{昵称}、{目标}（这个位置会 @ 交换对象，去掉就不 @）"
+            },
+            "swap_no_request": {
+                "description": "没有找到要回应的交换请求",
+                "type": "string",
+                "default": "{昵称}，请在命令后@发起者，或用\"查看交换请求\"命令查看当前请求哦~",
+                "hint": "同意 / 拒绝交换时没有 @ 到向自己发起请求的人。占位符：{昵称}"
+            },
+            "swap_rejected": {
+                "description": "拒绝交换",
+                "type": "string",
+                "default": "{目标}，对方婉拒了你的交换请求，下次加油吧~",
+                "hint": "占位符：{目标}（这个位置会 @ 发起者，去掉就不 @）"
+            },
+            "swap_none": {
+                "description": "没有交换请求",
+                "type": "string",
+                "default": "你当前没有任何交换请求哦~",
+                "hint": "查看交换请求时一条都没有。没有占位符"
+            },
+            "swap_replaced": {
+                "description": "更换交换对象",
+                "type": "string",
+                "default": "已自动取消你之前发起的交换请求~",
+                "hint": "已有待处理的请求时又发起一次，旧请求被取消。没有占位符"
+            },
+            "swap_replaced_refund": {
+                "description": "更换交换对象并返还次数",
+                "type": "string",
+                "default": "已自动取消你之前发起的交换请求并返还次数~",
+                "hint": "同上，旧请求是今天发起的，它用掉的次数会返还。没有占位符"
+            },
+            "swap_expired": {
+                "description": "同意的交换请求已过期",
+                "type": "string",
+                "default": "该交换请求已过期，请重新发起交换吧~",
+                "hint": "请求是昨天发起的。没有占位符"
+            },
+            "swap_expired_reject": {
+                "description": "拒绝的交换请求已过期",
+                "type": "string",
+                "default": "该交换请求已过期，无需拒绝啦~",
+                "hint": "请求是昨天发起的。没有占位符"
+            },
+            "swap_changed": {
+                "description": "交换时老婆已经变了",
+                "type": "string",
+                "default": "交换失败，有一方的老婆已经发生变化，请重新发起交换吧~",
+                "hint": "同意交换时有一方今天的老婆已经不在了。没有占位符"
+            },
+            "swap_cancelled": {
+                "description": "老婆变动后取消交换请求",
+                "type": "string",
+                "default": "已自动取消 {数量} 条相关的交换请求并返还次数~",
+                "hint": "老婆被牛走、换掉或交换之后，和 TA 有关的交换请求自动取消。占位符：{数量}"
+            },
+            "swap_unlock": {
+                "description": "交换后解锁新老婆",
+                "type": "string",
+                "default": "🆕 {群友} 的图鉴解锁了新老婆~",
+                "hint": "附在交换成功的回复后面。占位符：{群友}（图鉴多了新老婆的人）"
+            },
+            "group_wives_empty": {
+                "description": "今天还没有人抽老婆",
+                "type": "string",
+                "default": "今天群里还没有人抽老婆，快来抢第一个吧~",
+                "hint": "发送「群老婆」时。没有占位符"
+            },
+            "gallery_empty": {
+                "description": "自己的图鉴是空的",
+                "type": "string",
+                "default": "你的图鉴还是空的，快去抽老婆解锁吧~",
+                "hint": "发送「老婆图鉴」时。没有占位符"
+            },
+            "gallery_empty_other": {
+                "description": "对方的图鉴是空的",
+                "type": "string",
+                "default": "对方的图鉴还是空的哦~",
+                "hint": "发送「老婆图鉴 @用户」时。没有占位符"
+            },
+            "group_gallery_empty": {
+                "description": "群图鉴是空的",
+                "type": "string",
+                "default": "本群图鉴还是空的，快去抽老婆解锁吧~",
+                "hint": "发送「群老婆图鉴」时。没有占位符"
+            },
+            "rank_empty": {
+                "description": "排行还没有数据",
+                "type": "string",
+                "default": "本群还没有排行数据，快去抽老婆吧~",
+                "hint": "发送「老婆排行」时。没有占位符"
+            }
+        }
     },
     "image_base_url": {
         "description": "图片服务器基础 URL",
