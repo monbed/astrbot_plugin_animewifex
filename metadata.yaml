@@ -7,7 +7,7 @@ desc: |
   得到过的老婆会记入图鉴，可以查看个人和全群的收集进度、本群排行榜，以及今天群里所有人的老婆。
   帮助、图鉴、排行等列表可以渲染成二次元风格的图片卡片，自带四套模板，清晰度和条目数量可调，也可以一键切回纯文字。
   支持本地图库和自定义图床，次数、概率、禁言时长等可在插件配置中调整。
-version: "2.3.1"
+version: "2.3.2"
 astrbot_version: ">=4.0.0"
 author: monbed
 repo: https://github.com/monbed/astrbot_plugin_animewifex

@@ -154,7 +154,7 @@ def _pick_page(asked: int, pages: int) -> tuple[int, str]:
     """把想看的页码落到实际有的页上，返回 (要显示的页码, 说明)
 
     页码不存在时照样显示最近的一页，但附一句说明，免得以为翻页成功了；
-    页码存在时说明为空。老婆图鉴和群老婆图鉴共用。
+    页码存在时说明为空。群老婆、老婆图鉴和群老婆图鉴共用。
     """
     if asked > pages:
         return pages, f"没有第 {asked} 页，已显示最后一页（共 {pages} 页）"
@@ -201,11 +201,15 @@ def help_view() -> ListView:
 # ==================== 群老婆 ====================
 
 
-def group_wives_view(cfg: dict, uid: str, today: str, limit: int) -> ListView | None:
+def group_wives_view(
+    cfg: dict, uid: str, page: int, today: str, page_size: int
+) -> ListView | None:
     """群老婆一览：今天群里所有人的老婆；今天还没有人抽时返回 None
 
     cfg: 群的老婆记录 {用户: {"img", "date", "owner"}}
-    limit: 最多列出的老婆数，超出的只在末尾提示数量
+    uid: 发指令的人
+    page: 想看的页码，超出范围时取最近的一页，并在内容里说明这个页码不存在
+    page_size: 每页列出的老婆数
     """
     owners_by_wife = {}
     image_by_wife = {}
@@ -220,12 +224,15 @@ def group_wives_view(cfg: dict, uid: str, today: str, limit: int) -> ListView | 
     if not owners_by_wife:
         return None
 
-    # 发指令的人自己的老婆排在最前，保证条目超过上限时也看得到；
+    # 发指令的人自己的老婆排在最前，不用翻页就看得到；
     # 其次是撞老婆的，其余保持原有顺序
     my_key = wife_key(cfg[uid].get("img")) if has_today_wife(cfg, uid, today) else ""
     items = sorted(owners_by_wife.items(), key=lambda kv: (kv[0] != my_key, -len(kv[1])))
-    shown = items[:limit]
-    rest = len(items) - len(shown)
+    pages = (len(items) - 1) // page_size + 1
+    page, page_note = _pick_page(page, pages)
+    start = (page - 1) * page_size
+    shown = items[start : start + page_size]
+    next_hint = f"发送「群老婆 {page + 1}」查看下一页" if page < pages else ""
     total = sum(len(owners) for owners in owners_by_wife.values())
     clashes = sum(1 for _, owners in items if len(owners) > 1)
 
@@ -233,12 +240,16 @@ def group_wives_view(cfg: dict, uid: str, today: str, limit: int) -> ListView | 
     if clashes:
         head += f" · 撞老婆 {clashes} 组"
     lines = [head]
+    if pages > 1:
+        lines.append(f"—— 第 {page}/{pages} 页 ——")
+    if page_note:
+        lines.append(page_note)
     for key, owners in shown:
         mark = "💥 " if len(owners) > 1 else ""
         mine = "👉 " if key == my_key else ""
         lines.append(f"{mine}{mark}{'、'.join(owners)}：{format_wife(key)}")
-    if rest:
-        lines.append(f"……还有 {rest} 位老婆没有列出")
+    if next_hint:
+        lines.append(next_hint)
 
     grid = [
         _wife_item(
@@ -257,13 +268,18 @@ def group_wives_view(cfg: dict, uid: str, today: str, limit: int) -> ListView | 
     ]
     if clashes:
         stats.append({"label": "撞老婆", "value": str(clashes), "unit": "组"})
+    footer = [f"第 {page} / {pages} 页"] if pages > 1 else []
+    if page_note:
+        footer.append(page_note)
+    if next_hint:
+        footer.append(next_hint)
     card = {
         "accent": "peach",
         "kicker": "TODAY'S WIVES",
         "title": "今日群老婆",
         "stats": stats,
         "sections": [{"kind": "grid", "cols": 4, "items": grid}],
-        "footer": [f"还有 {rest} 位老婆没有列出"] if rest else [],
+        "footer": footer,
     }
     return ListView("\n".join(lines), card)
 

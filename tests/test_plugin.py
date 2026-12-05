@@ -242,16 +242,101 @@ class ViewsTest(unittest.TestCase):
 
     def test_group_wives(self):
         for uid in ("1003", "1009", "2000"):
-            for limit in (4, 30):
-                view = views.group_wives_view(self.group_cfg(), uid, TODAY, limit)
-                self.assert_card_in_text(view)
-                self.assertNotIn("昨天的人", view.text)
-        view = views.group_wives_view(self.group_cfg(), "1005", TODAY, 4)
+            for size in (4, 30):
+                for page in (0, 1, 2, 9):
+                    view = views.group_wives_view(self.group_cfg(), uid, page, TODAY, size)
+                    self.assert_card_in_text(view)
+                    self.assertNotIn("昨天的人", view.text)
+        view = views.group_wives_view(self.group_cfg(), "1005", 1, TODAY, 4)
         # 自己的老婆排第一并做了标记，两边都一样
         self.assertTrue(view.card["sections"][0]["items"][0]["mine"])
-        self.assertTrue(view.text.split("\n")[1].startswith("👉 "))
+        self.assertTrue(view.text.split("\n")[2].startswith("👉 "))
         self.assertIn("共 7 人 · 6 位老婆 · 撞老婆 1 组", view.text)
-        self.assertIsNone(views.group_wives_view({}, "1003", TODAY, 30))
+        self.assertIsNone(views.group_wives_view({}, "1003", 1, TODAY, 30))
+        # 一页放得下时和加翻页之前一样，不显示页码
+        view = views.group_wives_view(self.group_cfg(), "1005", 1, TODAY, 30)
+        self.assertNotIn("页", view.text)
+        self.assertEqual(view.card["footer"], [])
+        self.assertTrue(view.text.split("\n")[1].startswith("👉 "))
+
+    @staticmethod
+    def many_wives(people, wives):
+        """people 个人抽了 wives 位不同的老婆（people 大于 wives 时有人撞老婆）"""
+        return {
+            str(1000 + i): {
+                "img": f"img1/作品!角色{i % wives:02d}.jpg",
+                "date": TODAY,
+                "owner": f"群友{i:02d}",
+            }
+            for i in range(people)
+        }
+
+    def test_group_wives_pages_cover_everyone_once(self):
+        """翻完所有页，今天的每位老婆正好出现一次；自己的在第一页第一位，撞老婆的紧随其后"""
+        for people, wives, size, expected_pages in (
+            (30, 30, 30, 1),
+            (31, 31, 30, 2),
+            (50, 45, 30, 2),
+            (50, 45, 4, 12),
+            (9, 9, 4, 3),
+        ):
+            cfg = self.many_wives(people, wives)
+            uid = str(1000 + people - 1)
+            pages = [
+                views.group_wives_view(cfg, uid, n, TODAY, size)
+                for n in range(1, expected_pages + 1)
+            ]
+            names = [i["name"] for v in pages for i in v.card["sections"][0]["items"]]
+            self.assertEqual(len(names), wives, (people, wives, size))
+            self.assertEqual(len(set(names)), wives)
+            first = pages[0].card["sections"][0]["items"]
+            self.assertTrue(first[0]["mine"])
+            self.assertEqual(sum(1 for v in pages for i in v.card["sections"][0]["items"] if i["mine"]), 1)
+            # 撞老婆的都排在不撞的前面
+            marks = [bool(i["mark"]) for v in pages for i in v.card["sections"][0]["items"]][1:]
+            self.assertEqual(marks, sorted(marks, reverse=True))
+            for number, view in enumerate(pages, 1):
+                self.assert_card_in_text(view)
+                self.assertLessEqual(len(view.card["sections"][0]["items"]), size)
+                # 人数、老婆数每一页都有
+                self.assertEqual(view.text.split("\n")[0], pages[0].text.split("\n")[0])
+                self.assertEqual(view.card["stats"], pages[0].card["stats"])
+                hint = f"发送「群老婆 {number + 1}」查看下一页"
+                self.assertEqual(hint in view.text.split("\n"), number < expected_pages)
+                self.assertEqual(hint in view.card["footer"], number < expected_pages)
+                if expected_pages > 1:
+                    self.assertEqual(view.text.split("\n")[1], f"—— 第 {number}/{expected_pages} 页 ——")
+                    self.assertEqual(view.card["footer"][0], f"第 {number} / {expected_pages} 页")
+                else:
+                    self.assertNotIn("页", view.text)
+                self.assertNotIn("没有列出", view.text)
+
+    def test_group_wives_page_out_of_range(self):
+        """页码不存在时的说明和图鉴用的是同一句"""
+        cfg = self.many_wives(50, 45)
+        small = self.many_wives(3, 3)
+
+        def view(data, page):
+            return views.group_wives_view(data, "1049", page, TODAY, 30)
+
+        cases = [
+            (small, 2, 1, "没有第 2 页，已显示最后一页（共 1 页）"),
+            (cfg, 3, 2, "没有第 3 页，已显示最后一页（共 2 页）"),
+            (cfg, 0, 1, "页码从 1 开始，已显示第 1 页（共 2 页）"),
+        ]
+        for data, asked, actual, note in cases:
+            got, expected = view(data, asked), view(data, actual)
+            self.assertIn(note, got.text.split("\n"))
+            self.assertIn(note, got.card["footer"])
+            self.assertEqual(got.text.replace(note + "\n", ""), expected.text)
+            self.assertEqual([x for x in got.card["footer"] if x != note], expected.card["footer"])
+            self.assertEqual(got.card["sections"], expected.card["sections"])
+        # 和老婆图鉴、群老婆图鉴的说明一字不差
+        profiles = make_profiles({"1": 3})
+        note = cases[0][3]
+        self.assertIn(note, views.gallery_view(profiles, "1", "1", "甲", 2, TODAY, 20, set()).text)
+        self.assertIn(note, views.group_gallery_view(profiles, "1", 2, TODAY, 20, set()).text)
+        self.assertIn(note, view(small, 2).text)
 
     def test_gallery(self):
         profiles = make_profiles(
@@ -789,7 +874,11 @@ class CommandMatchTest(PluginCase):
         self.assertIsNone(match("群老婆图鉴有多少"))
         # 加了页码之后，更短的「群老婆」「老婆图鉴」不会把它截走
         self.assertEqual(match("群老婆"), "群老婆")
-        self.assertIsNone(match("群老婆 2"))
+        self.assertEqual(match("群老婆 2"), "群老婆")
+        self.assertEqual(match("群老婆 第2页"), "群老婆")
+        self.assertEqual(match("群老婆2"), "群老婆")
+        self.assertIsNone(match("群老婆 图鉴"))
+        self.assertIsNone(match("群老婆都有谁"))
         self.assertEqual(match("老婆排行榜 牛王"), "老婆排行")
         self.assertIsNone(match("换老婆次数还剩几次"))
 
@@ -1082,6 +1171,35 @@ class ImageModeTest(PluginCase):
         finally:
             self.plugin.render_mode = "image"
         return replies
+
+    async def test_group_wives_paging(self):
+        # 今天 6 个人各有一位老婆，每页 4 位
+        self.plugin.group_wives_max = 4
+        self.write_wives({str(1001 + i): POOL[i + 2] for i in range(6)})
+        hint = "发送「群老婆 2」查看下一页"
+        _, event = await self.say("群老婆")
+        self.assertEqual([r.text for r in event.sent], ["[图片]"])
+        card = self.plugin.rendered[-1][1]
+        self.assertEqual(card["footer"], ["第 1 / 2 页", hint])
+        self.assertEqual(len(card["sections"][0]["items"]), 4)
+        self.assertTrue(card["sections"][0]["items"][0]["mine"])
+        await self.say("群老婆 2")
+        card = self.plugin.rendered[-1][1]
+        self.assertEqual(card["footer"], ["第 2 / 2 页"])
+        self.assertEqual(len(card["sections"][0]["items"]), 2)
+        for item in card["sections"][0]["items"]:
+            self.assertIn("thumb", item)
+        await self.say("群老婆 3")
+        self.assertEqual(
+            self.plugin.rendered[-1][1]["footer"],
+            ["第 2 / 2 页", "没有第 3 页，已显示最后一页（共 2 页）"],
+        )
+        (reply,) = await self.text_of("群老婆 第2页")
+        lines = reply.split("\n")
+        self.assertEqual(lines[1], "—— 第 2/2 页 ——")
+        self.assertEqual(len(lines), 4)
+        (reply,) = await self.text_of("群老婆")
+        self.assertEqual(reply.split("\n")[-1], hint)
 
     async def test_group_gallery_paging(self):
         # 全群 13 位：第 1 页 10 位，第 2 页 3 位

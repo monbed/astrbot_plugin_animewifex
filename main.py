@@ -79,7 +79,7 @@ GALLERY_PAGE_SIZE = 20
 # 综合排行每个榜单显示的人数 / 单独查看某个榜单时显示的人数
 RANK_TOP_N = 5
 RANK_SINGLE_TOP_N = 10
-# 群老婆一览最多显示的老婆数，避免大群刷屏
+# 群老婆一览每页显示的老婆数，避免大群刷屏
 GROUP_WIVES_MAX_LINES = 30
 
 # 撞老婆播报中最多列出的群友数量
@@ -261,7 +261,7 @@ class WifePlugin(Star):
             "老婆帮助": (self.wife_help, ARG_NONE),
             "抽老婆": (self.animewife, ARG_NONE),
             "查老婆": (self.search_wife, ARG_NAME),
-            "群老婆": (self.group_wives, ARG_NONE),
+            "群老婆": (self.group_wives, ARG_PAGE),
             "老婆图鉴": (self.wife_gallery, ARG_PAGE),
             "群老婆图鉴": (self.group_gallery, ARG_PAGE),
             "老婆排行": (self.wife_rank, ARG_BOARD),
@@ -1006,7 +1006,11 @@ class WifePlugin(Star):
         gid = str(event.message_obj.group_id)
         uid = str(event.get_sender_id())
         view = group_wives_view(
-            self.load_group_config(gid), uid, get_today(self.tz), self.group_wives_max
+            self.load_group_config(gid),
+            uid,
+            self._page_arg(self._command_arg(event, "群老婆")),
+            get_today(self.tz),
+            self.group_wives_max,
         )
         async for res in self._send_view(event, "群老婆", view, "group_wives_empty"):
             yield res
