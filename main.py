@@ -263,7 +263,7 @@ class WifePlugin(Star):
             "查老婆": (self.search_wife, ARG_NAME),
             "群老婆": (self.group_wives, ARG_NONE),
             "老婆图鉴": (self.wife_gallery, ARG_PAGE),
-            "群老婆图鉴": (self.group_gallery, ARG_NONE),
+            "群老婆图鉴": (self.group_gallery, ARG_PAGE),
             "老婆排行": (self.wife_rank, ARG_BOARD),
             "牛老婆": (self.ntr_wife, ARG_NAME),
             "复仇": (self.revenge_wife, ARG_NONE),
@@ -764,10 +764,13 @@ class WifePlugin(Star):
             pool = others or pool
         return random.choice(pool) if pool else None
 
-    async def _wife_pool_size(self) -> int:
-        """图片池中的角色总数（按角色键去重），拿不到列表时返回 0"""
+    async def _wife_pool_keys(self) -> set[str]:
+        """图片池里的全部角色键（同一角色的多张图只算一个），拿不到列表时为空
+
+        只用已有的列表，不发起网络请求：图鉴里显示进度用，不值得为它等网络。
+        """
         pool = await self._load_wife_pool(refresh=False)
-        return len({wife_key(img) for img in pool} - {""})
+        return {wife_key(img) for img in pool} - {""}
 
     def _parse_wife_name(self, img: str) -> tuple[str, str | None]:
         """从图片标识解析出 (角色名, 作品来源)，无来源时来源为 None"""
@@ -1025,14 +1028,14 @@ class WifePlugin(Star):
                 self._page_arg(self._command_arg(event, "老婆图鉴")),
                 get_today(self.tz),
                 self.gallery_page_size,
-                await self._wife_pool_size(),
+                await self._wife_pool_keys(),
             )
         empty = "gallery_empty" if tid == uid else "gallery_empty_other"
         async for res in self._send_view(event, "老婆图鉴", view, empty):
             yield res
 
     async def group_gallery(self, event: AstrMessageEvent):
-        """群老婆图鉴：全群合计的收集进度"""
+        """群老婆图鉴：全群合计的收集进度；带页码时翻看更早解锁的老婆"""
         gid = str(event.message_obj.group_id)
         uid = str(event.get_sender_id())
         profiles = self.load_group_profiles(gid)
@@ -1040,7 +1043,12 @@ class WifePlugin(Star):
         view = None
         if any(profile["wives"] for profile in profiles.values()):
             view = group_gallery_view(
-                profiles, uid, get_today(self.tz), await self._wife_pool_size()
+                profiles,
+                uid,
+                self._page_arg(self._command_arg(event, "群老婆图鉴")),
+                get_today(self.tz),
+                self.gallery_page_size,
+                await self._wife_pool_keys(),
             )
         async for res in self._send_view(
             event, "群老婆图鉴", view, "group_gallery_empty"

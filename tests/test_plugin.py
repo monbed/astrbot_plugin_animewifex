@@ -60,6 +60,11 @@ def make_profiles(counts: dict, stats: dict | None = None) -> dict:
     return profiles
 
 
+def pool_keys(count: int = 300, skip=()) -> set:
+    """和 make_profiles 配套的图片池角色键：编号 0..count-1 的角色，skip 里的编号除外"""
+    return {f"作品{i % 4}!角色{i}" for i in range(count) if i not in skip}
+
+
 # ==================== 文案 ====================
 
 
@@ -254,30 +259,241 @@ class ViewsTest(unittest.TestCase):
             {"1": {"ntr_ok": 4, "ntr_lost": 1, "revenge_ok": 2}, "2": {"ntr_lost": 3}},
         )
         for tid, uid in (("1", "1"), ("2", "1"), ("4", "4")):
-            for page in (1, 2, 99):
-                for total in (0, 300):
-                    view = views.gallery_view(profiles, tid, uid, "发送者", page, TODAY, 20, total)
+            for page in (0, 1, 2, 99):
+                for pool in (set(), pool_keys(), pool_keys(skip=(0, 1, 2)), pool_keys(2)):
+                    view = views.gallery_view(profiles, tid, uid, "发送者", page, TODAY, 20, pool)
                     self.assert_card_in_text(view)
-        first = views.gallery_view(profiles, "1", "1", "发送者", 1, TODAY, 20, 300)
-        second = views.gallery_view(profiles, "1", "1", "发送者", 2, TODAY, 20, 300)
+        first = views.gallery_view(profiles, "1", "1", "发送者", 1, TODAY, 20, pool_keys())
+        second = views.gallery_view(profiles, "1", "1", "发送者", 2, TODAY, 20, pool_keys())
         self.assertIn("常遇作品", first.text)
         self.assertTrue(first.card["tags"])
         # 常遇作品只在第一页，两边都一样
         self.assertNotIn("常遇作品", second.text)
         self.assertFalse(second.card["tags"])
         self.assertEqual(len(second.card["sections"][0]["items"]), 6)
-        self.assertIsNone(views.gallery_view(profiles, "9", "1", "", 1, TODAY, 20, 0))
+        self.assertIsNone(views.gallery_view(profiles, "9", "1", "", 1, TODAY, 20, set()))
+
+    def test_progress_counts_only_characters_still_in_pool(self):
+        """进度只算图片池里还有的角色，对不上的另外说明；名次和榜单照旧按全部记录算"""
+        profiles = make_profiles({"1": 6, "2": 3})
+
+        def personal(pool):
+            return views.gallery_view(profiles, "1", "1", "甲", 1, TODAY, 20, pool)
+
+        def group(pool):
+            return views.group_gallery_view(profiles, "1", 1, TODAY, 20, pool)
+
+        def chips(view):
+            return [(s["label"], s["value"]) for s in view.card["stats"]]
+
+        # 都对得上：和以前一样，没有多余的话
+        view = personal(pool_keys(40))
+        self.assertEqual(view.text.split("\n")[1], "已收集 6 / 40 位（15.0%），本群第 1 名")
+        self.assertNotIn("已不在图库", view.text)
+        self.assertNotIn("已不在图库", dict(chips(view)))
+        self.assertEqual(
+            group(pool_keys(40)).text.split("\n")[1], "全群已收集 6 / 40 位（15.0%），2 人参与"
+        )
+
+        # 图床删掉 / 改名了 2 位
+        pool = pool_keys(40, skip=(0, 1))
+        view = personal(pool)
+        self.assertEqual(
+            view.text.split("\n")[1],
+            "已收集 4 / 38 位（10.5%），本群第 1 名，另有 2 位已不在图库",
+        )
+        self.assertEqual(
+            (view.card["progress"]["count"], view.card["progress"]["total"]), (4, 38)
+        )
+        self.assertEqual(view.card["progress"]["percent"], "10.5")
+        self.assertIn(("已不在图库", "2"), chips(view))
+        # 图鉴里这 2 位还在，只是不计入进度
+        self.assertEqual(len(view.card["sections"][0]["items"]), 6)
+        view = group(pool)
+        self.assertEqual(
+            view.text.split("\n")[1],
+            "全群已收集 4 / 38 位（10.5%），2 人参与，另有 2 位已不在图库",
+        )
+        self.assertEqual(chips(view), [("参与", "2"), ("已不在图库", "2")])
+        # 榜单上的收集数不变
+        self.assertIn("1. 群友1 — 6 位（你）", view.text)
+        self.assertEqual(view.card["sections"][0]["items"][0]["value"], "6 位")
+
+        # 换成一套很小的图库：以前会显示「已收集 6 / 2 位（100.0%）」
+        view = personal({"作品1!角色5", "别的作品!别的角色"})
+        self.assertEqual(
+            view.text.split("\n")[1],
+            "已收集 1 / 2 位（50.0%），本群第 1 名，另有 5 位已不在图库",
+        )
+        # 图库和图鉴完全对不上
+        view = personal({"别的作品!别的角色"})
+        self.assertIn("已收集 0 / 1 位（0.0%）", view.text)
+        self.assertIn("另有 6 位已不在图库", view.text)
+        self.assertEqual(view.card["progress"]["width"], 0.0)
+
+        # 拿不到图片列表：无从区分，只显示图鉴里的数量
+        view = personal(set())
+        self.assertEqual(view.text.split("\n")[1], "已收集 6 位，本群第 1 名")
+        self.assertEqual(view.card["progress"]["total"], 0)
+        self.assertNotIn("已不在图库", view.text)
+
+    def test_progress_never_exceeds_total(self):
+        profiles = make_profiles({"1": 26, "2": 9})
+        for size in (1, 2, 5, 9, 26, 27, 300):
+            for skip in ((), (0,), tuple(range(0, 26, 2))):
+                pool = pool_keys(size, skip) or {"别的作品!别的角色"}
+                for view in (
+                    views.gallery_view(profiles, "1", "1", "甲", 1, TODAY, 20, pool),
+                    views.group_gallery_view(profiles, "1", 1, TODAY, 20, pool),
+                ):
+                    progress = view.card["progress"]
+                    self.assertLessEqual(progress["count"], progress["total"])
+                    self.assertLessEqual(progress["width"], 100.0)
+                    self.assertEqual(progress["total"], len(pool))
+                    gone = dict((s["label"], int(s["value"])) for s in view.card["stats"]).get(
+                        "已不在图库", 0
+                    )
+                    # 进度里的 + 已不在图库的 = 图鉴里的全部角色
+                    self.assertEqual(progress["count"] + gone, 26)
+                    self.assert_card_in_text(view)
+
+    def test_gallery_page_out_of_range(self):
+        """要的页码不存在时显示最近的一页，并且说明，文字版和卡片都有"""
+        profiles = make_profiles({"1": 26, "4": 3})
+
+        def view(tid, page):
+            return views.gallery_view(profiles, tid, tid, "发送者", page, TODAY, 20, set())
+
+        def shown(v):
+            return [item["name"] for item in v.card["sections"][0]["items"]]
+
+        cases = [
+            # (图鉴主人, 要的页码, 实际显示的页码, 说明)
+            ("4", 2, 1, "没有第 2 页，已显示最后一页（共 1 页）"),
+            ("4", 99, 1, "没有第 99 页，已显示最后一页（共 1 页）"),
+            ("1", 3, 2, "没有第 3 页，已显示最后一页（共 2 页）"),
+            ("1", 0, 1, "页码从 1 开始，已显示第 1 页（共 2 页）"),
+        ]
+        for tid, asked, actual, note in cases:
+            got, expected = view(tid, asked), view(tid, actual)
+            self.assertEqual(shown(got), shown(expected), (tid, asked))
+            self.assertIn(note, got.text.split("\n"))
+            self.assertIn(note, got.card["footer"])
+            # 除了这句说明，内容和直接看那一页完全一样
+            self.assertEqual(got.text.replace(note + "\n", ""), expected.text)
+            self.assertEqual([x for x in got.card["footer"] if x != note], expected.card["footer"])
+        # 页码存在时没有这句说明
+        for tid, page in (("4", 1), ("1", 1), ("1", 2)):
+            v = view(tid, page)
+            self.assertNotIn("没有第", v.text)
+            self.assertNotIn("页码从", v.text)
+            self.assertFalse([x for x in v.card["footer"] if "没有第" in x or "页码从" in x])
 
     def test_group_gallery(self):
         profiles = make_profiles({"1": 26, "2": 9, "3": 9, "4": 5, "5": 1})
         for uid in ("1", "3", "5", "404"):
-            view = views.group_gallery_view(profiles, uid, TODAY, 300)
-            self.assert_card_in_text(view)
+            for page in (0, 1, 2, 3, 99):
+                for pool in (pool_keys(), pool_keys(skip=(0, 1, 2)), set()):
+                    view = views.group_gallery_view(profiles, uid, page, TODAY, 8, pool)
+                    self.assert_card_in_text(view)
         # 并列第二的两个人名次相同，文字版和卡片一致
-        view = views.group_gallery_view(profiles, "5", TODAY, 0)
+        view = views.group_gallery_view(profiles, "5", 1, TODAY, 20, set())
         self.assertIn("2. 群友2 — 9 位\n2. 群友3 — 9 位", view.text)
         self.assertEqual([m["rank"] for m in view.card["sections"][0]["items"]], [1, 2, 2, 5])
-        self.assertIsNone(views.group_gallery_view(make_profiles({"1": 0}), "1", TODAY, 0))
+        self.assertIsNone(
+            views.group_gallery_view(make_profiles({"1": 0}), "1", 1, TODAY, 20, set())
+        )
+
+    def group_pages(self, count, page_size, uid="1"):
+        """全群共 count 位角色时，从第 1 页一路翻到最后一页"""
+        profiles = make_profiles({"1": count, "2": min(count, 3)})
+        first = views.group_gallery_view(profiles, uid, 1, TODAY, page_size, set())
+        pages = [first]
+        while "查看更早解锁的老婆" in pages[-1].text:
+            pages.append(
+                views.group_gallery_view(profiles, uid, len(pages) + 1, TODAY, page_size, set())
+            )
+            self.assertLess(len(pages), 50)
+        return profiles, pages
+
+    @staticmethod
+    def grid_of(view):
+        return view.card["sections"][-1]
+
+    def test_group_gallery_pages_cover_everything_once(self):
+        """翻完所有页，本群解锁过的每个角色正好出现一次，顺序是从新到旧"""
+        for count, page_size, expected_pages in (
+            (3, 20, 1),
+            (10, 20, 1),
+            (11, 20, 2),
+            (30, 20, 2),
+            (31, 20, 3),
+            (26, 4, 5),
+        ):
+            profiles, pages = self.group_pages(count, page_size)
+            self.assertEqual(len(pages), expected_pages, (count, page_size))
+            names = [item["name"] for view in pages for item in self.grid_of(view)["items"]]
+            self.assertEqual(len(names), count)
+            self.assertEqual(len(set(names)), count)
+            dates = [
+                profiles["1"]["wives"][f"作品{int(name[2:]) % 4}!{name}"] for name in names
+            ]
+            self.assertEqual(dates, sorted(dates, reverse=True))
+            for number, view in enumerate(pages, 1):
+                self.assert_card_in_text(view)
+                size = len(self.grid_of(view)["items"])
+                if number == 1:
+                    self.assertEqual(size, min(count, views.GALLERY_RECENT_N))
+                else:
+                    self.assertLessEqual(size, page_size)
+                if expected_pages > 1:
+                    self.assertIn(f"—— 第 {number}/{expected_pages} 页 ——", view.text)
+                    self.assertIn(f"第 {number} / {expected_pages} 页", view.card["footer"])
+                else:
+                    # 只有一页时和加翻页之前一样，不显示页码
+                    self.assertNotIn("页", view.text)
+                    self.assertEqual(view.card["footer"], [])
+                hint = f"发送「群老婆图鉴 {number + 1}」查看更早解锁的老婆"
+                self.assertEqual(hint in view.text, number < expected_pages)
+                self.assertEqual(hint in view.card["footer"], number < expected_pages)
+
+    def test_group_gallery_summary_only_on_first_page(self):
+        _, (first, second, third) = self.group_pages(31, 20, uid="2")
+        self.assertEqual([s["title"] for s in first.card["sections"]], ["收集最多", "最近解锁"])
+        self.assertTrue(first.card["tags"])
+        for view in (second, third):
+            self.assertEqual([s["title"] for s in view.card["sections"]], ["更早解锁"])
+            self.assertFalse(view.card["tags"])
+            self.assertNotIn("收集最多", view.text)
+            self.assertNotIn("常遇作品", view.text)
+            self.assertNotIn("最近解锁", view.text)
+            # 进度和参与人数每一页都有
+            self.assertEqual(view.text.split("\n")[1], first.text.split("\n")[1])
+            self.assertEqual(view.card["progress"], first.card["progress"])
+            self.assertEqual(view.card["stats"], first.card["stats"])
+
+    def test_group_gallery_page_out_of_range(self):
+        profiles = make_profiles({"1": 31, "2": 3})
+
+        def view(count_profiles, page):
+            return views.group_gallery_view(count_profiles, "2", page, TODAY, 20, set())
+
+        small = make_profiles({"1": 3})
+        cases = [
+            (small, 2, 1, "没有第 2 页，已显示最后一页（共 1 页）"),
+            (profiles, 4, 3, "没有第 4 页，已显示最后一页（共 3 页）"),
+            (profiles, 0, 1, "页码从 1 开始，已显示第 1 页（共 3 页）"),
+        ]
+        for data, asked, actual, note in cases:
+            got, expected = view(data, asked), view(data, actual)
+            self.assertIn(note, got.text.split("\n"))
+            self.assertIn(note, got.card["footer"])
+            # 除了这句说明，内容和直接看那一页完全一样
+            self.assertEqual(got.text.replace(note + "\n", ""), expected.text)
+            self.assertEqual([x for x in got.card["footer"] if x != note], expected.card["footer"])
+            self.assertEqual(got.card["sections"], expected.card["sections"])
+            self.assert_card_in_text(got)
+        self.assertNotIn("没有第", view(profiles, 3).text)
 
     def test_rank(self):
         profiles = make_profiles(
@@ -565,6 +781,15 @@ class CommandMatchTest(PluginCase):
         self.assertIsNone(match("清理图鉴 2"))
         self.assertEqual(match("老婆图鉴 第2页"), "老婆图鉴")
         self.assertEqual(match("群老婆图鉴"), "群老婆图鉴")
+        self.assertEqual(match("群老婆图鉴 2"), "群老婆图鉴")
+        self.assertEqual(match("群老婆图鉴 第2页！"), "群老婆图鉴")
+        # 页码前不空格也认，和「老婆图鉴2」一样
+        self.assertEqual(match("群老婆图鉴2"), "群老婆图鉴")
+        self.assertEqual(match("老婆图鉴2"), "老婆图鉴")
+        self.assertIsNone(match("群老婆图鉴有多少"))
+        # 加了页码之后，更短的「群老婆」「老婆图鉴」不会把它截走
+        self.assertEqual(match("群老婆"), "群老婆")
+        self.assertIsNone(match("群老婆 2"))
         self.assertEqual(match("老婆排行榜 牛王"), "老婆排行")
         self.assertIsNone(match("换老婆次数还剩几次"))
 
@@ -736,6 +961,31 @@ class CleanGalleryTest(PluginCase):
         replies, _ = await self.say("老婆图鉴")
         self.assertIn("已收集 2 / 9 位", replies[0])
 
+    async def test_progress_before_and_after_cleanup(self):
+        """图片列表 10 张图、9 个角色；1001 的 3 条记录里有 2 条对不上"""
+        replies, _ = await self.say("老婆图鉴")
+        self.assertEqual(
+            replies[0].split("\n")[1],
+            "已收集 1 / 9 位（11.1%），本群第 1 名，另有 2 位已不在图库",
+        )
+        replies, _ = await self.say("群老婆图鉴")
+        self.assertEqual(
+            replies[0].split("\n")[1],
+            "全群已收集 2 / 9 位（22.2%），2 人参与，另有 2 位已不在图库",
+        )
+        self.assertIn("1. 甲 — 3 位（你）", replies[0])
+        await self.say("清理图鉴", uid="9999")
+        await self.say("清理图鉴 确认", uid="9999")
+        # 改名的那位找回来了，删除的那位不再提
+        replies, _ = await self.say("老婆图鉴")
+        self.assertEqual(replies[0].split("\n")[1], "已收集 2 / 9 位（22.2%），本群第 1 名")
+        replies, _ = await self.say("群老婆图鉴")
+        self.assertEqual(replies[0].split("\n")[1], "全群已收集 3 / 9 位（33.3%），2 人参与")
+        # 拿不到图片列表时只显示数量
+        self.write_pool([])
+        replies, _ = await self.say("老婆图鉴")
+        self.assertEqual(replies[0].split("\n")[1], "已收集 2 位，本群第 1 名")
+
     async def test_confirm_without_preview_only_previews(self):
         before = read_bytes(self.profile_path())
         replies, _ = await self.say("清理图鉴 确认", uid="9999")
@@ -832,6 +1082,51 @@ class ImageModeTest(PluginCase):
         finally:
             self.plugin.render_mode = "image"
         return replies
+
+    async def test_group_gallery_paging(self):
+        # 全群 13 位：第 1 页 10 位，第 2 页 3 位
+        self.write_profiles(make_profiles({"1001": 13, "1002": 3}))
+        hint = "发送「群老婆图鉴 2」查看更早解锁的老婆"
+        await self.say("群老婆图鉴")
+        card = self.plugin.rendered[-1][1]
+        self.assertEqual(card["footer"], ["第 1 / 2 页", hint])
+        self.assertEqual(len(card["sections"][-1]["items"]), 10)
+        _, event = await self.say("群老婆图鉴 2")
+        self.assertEqual([r.text for r in event.sent], ["[图片]"])
+        card = self.plugin.rendered[-1][1]
+        self.assertEqual(card["footer"], ["第 2 / 2 页"])
+        self.assertEqual([s["title"] for s in card["sections"]], ["更早解锁"])
+        self.assertEqual(len(card["sections"][0]["items"]), 3)
+        for item in card["sections"][0]["items"]:
+            self.assertIn("thumb", item)
+        await self.say("群老婆图鉴 3")
+        self.assertEqual(
+            self.plugin.rendered[-1][1]["footer"],
+            ["第 2 / 2 页", "没有第 3 页，已显示最后一页（共 2 页）"],
+        )
+        (reply,) = await self.text_of("群老婆图鉴 第2页")
+        lines = reply.split("\n")
+        self.assertEqual(lines[2:4], ["—— 第 2/2 页 ——", "更早解锁："])
+        self.assertEqual(len(lines), 7)
+        (reply,) = await self.text_of("群老婆图鉴")
+        self.assertEqual(reply.split("\n")[-1], hint)
+
+    async def test_page_out_of_range_is_explained(self):
+        note = "没有第 2 页，已显示最后一页（共 1 页）"
+        # 图片模式：说明在卡片页脚里
+        _, event = await self.say("老婆图鉴 2")
+        self.assertEqual([r.text for r in event.sent], ["[图片]"])
+        self.assertEqual(self.plugin.rendered[-1][1]["footer"], [note])
+        _, event = await self.say("老婆图鉴 第2页", at=("1002",))
+        self.assertEqual(self.plugin.rendered[-1][1]["footer"], [note])
+        self.assertIn("群友1002的老婆图鉴", self.plugin.rendered[-1][1]["title"])
+        await self.say("老婆图鉴")
+        self.assertEqual(self.plugin.rendered[-1][1]["footer"], [])
+        # 文字模式：说明在列表前面
+        (reply,) = await self.text_of("老婆图鉴 2")
+        self.assertIn(note, reply.split("\n"))
+        (reply,) = await self.text_of("老婆图鉴 1")
+        self.assertNotIn("没有第", reply)
 
     async def test_card_is_sent_as_image(self):
         for command in ("群老婆", "老婆图鉴", "群老婆图鉴", "老婆排行", "老婆排行 图鉴"):

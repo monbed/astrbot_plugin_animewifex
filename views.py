@@ -15,10 +15,12 @@ from .texts import HELP_SECTIONS, HELP_TIP
 
 # 图鉴首页「常遇作品」与群图鉴「收集最多」显示的条目数
 GALLERY_TOP_N = 3
-# 群图鉴「最近解锁」显示的条目数
+# 群图鉴第一页「最近解锁」显示的条目数；更早解锁的从第二页起按图鉴每页数量列出
 GALLERY_RECENT_N = 10
 # 图片模式下标题里昵称的最大长度，超出部分显示省略号
 CARD_NAME_LIMIT = 12
+# 图鉴里有、现在图片池里已经没有的角色，在进度旁边这样称呼
+GONE_LABEL = "已不在图库"
 
 # 排行榜定义：(榜单名, 单独查看时的关键词, 数值单位)
 RANK_BOARDS = {
@@ -94,24 +96,45 @@ def _wife_item(key: str, img: str | None = None, **extra) -> dict:
     }
 
 
-def _progress_text(label: str, count: int, total: int) -> str:
-    """收集进度文本；拿不到角色总数时只显示已收集数"""
-    if total <= 0:
-        return f"{label} {count} 位"
-    percent = min(100.0, count / total * 100)
-    return f"{label} {count} / {total} 位（{percent:.1f}%）"
+def _progress(label: str, keys, pool_keys) -> tuple[str, dict, int]:
+    """收集进度，返回 (文字, 卡片数据, 已不在图库的角色数)
 
-
-def _progress_card(label: str, count: int, total: int) -> dict:
-    """收集进度的卡片数据；total 为 0 表示拿不到角色总数，只显示已收集数"""
-    percent = min(100.0, count / total * 100) if total > 0 else 0.0
-    return {
+    keys: 图鉴里的角色键；pool_keys: 现在图片池里的角色键，拿不到图片列表时为空。
+    进度只算图片池里还有的角色：图床改名、删图，或换了一套图库之后，图鉴里按旧名字
+    记下的角色不在图片池里，算进去的话已收集数会虚高，甚至超过总数。这些角色单独
+    计数，由调用方另起一句说明。拿不到图片列表时无从区分，只显示图鉴里的角色数。
+    """
+    keys = set(keys)
+    if not pool_keys:
+        card = {
+            "label": label,
+            "count": len(keys),
+            "total": 0,
+            "percent": "0.0",
+            "width": 0.0,
+        }
+        return f"{label} {len(keys)} 位", card, 0
+    have = sum(1 for key in keys if key in pool_keys)
+    total = len(pool_keys)
+    percent = have / total * 100
+    card = {
         "label": label,
-        "count": count,
-        "total": max(total, 0),
+        "count": have,
+        "total": total,
         "percent": f"{percent:.1f}",
         "width": round(percent, 1),
     }
+    text = f"{label} {have} / {total} 位（{percent:.1f}%）"
+    return text, card, len(keys) - have
+
+
+def _gone_text(gone: int) -> str:
+    """进度后面补的那一句：图鉴里有、图片池里已经没有的角色数"""
+    return f"另有 {gone} 位{GONE_LABEL}"
+
+
+def _gone_stat(gone: int) -> dict:
+    return {"label": GONE_LABEL, "value": str(gone), "unit": "位"}
 
 
 def _top_sources(keys) -> list[tuple[str, int]]:
@@ -125,6 +148,19 @@ def _top_sources(keys) -> list[tuple[str, int]]:
 
 def _top_sources_text(top: list[tuple[str, int]]) -> str:
     return "常遇作品：" + "、".join(f"{source}×{n}" for source, n in top)
+
+
+def _pick_page(asked: int, pages: int) -> tuple[int, str]:
+    """把想看的页码落到实际有的页上，返回 (要显示的页码, 说明)
+
+    页码不存在时照样显示最近的一页，但附一句说明，免得以为翻页成功了；
+    页码存在时说明为空。老婆图鉴和群老婆图鉴共用。
+    """
+    if asked > pages:
+        return pages, f"没有第 {asked} 页，已显示最后一页（共 {pages} 页）"
+    if asked < 1:
+        return 1, f"页码从 1 开始，已显示第 1 页（共 {pages} 页）"
+    return asked, ""
 
 
 # ==================== 老婆帮助 ====================
@@ -243,14 +279,15 @@ def gallery_view(
     page: int,
     today: str,
     page_size: int,
-    total: int,
+    pool_keys,
 ) -> ListView | None:
     """老婆图鉴：tid 已解锁的老婆；图鉴还是空的时返回 None
 
     profiles: 群图鉴档案 {用户: 档案}
     tid / uid: 图鉴的主人 / 发指令的人
-    page: 想看的页码，超出范围时取最近的一页
-    total: 图片池里的角色总数，拿不到时为 0
+    page: 想看的页码，超出范围时取最近的一页，并在内容里说明这个页码不存在
+    pool_keys: 现在图片池里的角色键，拿不到图片列表时为空；进度只算其中有的角色。
+               名次和排行榜仍按图鉴里的全部记录算，不随图片池变动
     """
     profile = profiles.get(tid)
     if not profile or not profile["wives"]:
@@ -267,7 +304,7 @@ def gallery_view(
     # 最近解锁的排在前面
     wives = sorted(profile["wives"].items(), key=lambda kv: (kv[1], kv[0]), reverse=True)
     pages = (len(wives) - 1) // page_size + 1
-    page = min(max(page, 1), pages)
+    page, page_note = _pick_page(page, pages)
     start = (page - 1) * page_size
     page_wives = wives[start : start + page_size]
 
@@ -278,9 +315,11 @@ def gallery_view(
     # 「常遇作品」只在第一页显示
     top_sources = _top_sources(profile["wives"]) if page == 1 else []
 
-    progress = _progress_text("已收集", len(wives), total)
+    progress, progress_card, gone = _progress("已收集", profile["wives"], pool_keys)
     if gallery_rank:
         progress += f"，本群第 {gallery_rank} 名"
+    if gone:
+        progress += "，" + _gone_text(gone)
     lines = [f"【{name}的老婆图鉴】", progress]
     if ntr_ok or ntr_lost:
         battle = f"牛到 {ntr_ok} 次 · 被牛 {ntr_lost} 次"
@@ -291,6 +330,8 @@ def gallery_view(
         lines.append(_top_sources_text(top_sources))
     if pages > 1:
         lines.append(f"—— 第 {page}/{pages} 页 ——")
+    if page_note:
+        lines.append(page_note)
     for key, date in page_wives:
         lines.append(f"{short_date(date, today)} {format_wife(key)}")
     if next_hint:
@@ -307,14 +348,18 @@ def gallery_view(
         ]
         if revenge_ok:
             stats.append({"label": "复仇成功", "value": str(revenge_ok), "unit": "次"})
+    if gone:
+        stats.append(_gone_stat(gone))
     footer = [f"第 {page} / {pages} 页"] if pages > 1 else []
+    if page_note:
+        footer.append(page_note)
     if next_hint:
         footer.append(next_hint)
     card = {
         "accent": "pink",
         "kicker": "WIFE GALLERY",
         "title": f"{clip_text(name, CARD_NAME_LIMIT)}的老婆图鉴",
-        "progress": _progress_card("已收集", len(wives), total),
+        "progress": progress_card,
         "stats": stats,
         "tags_title": "常遇作品",
         "tags": [{"text": source, "count": n} for source, n in top_sources],
@@ -328,9 +373,18 @@ def gallery_view(
 
 
 def group_gallery_view(
-    profiles: dict, uid: str, today: str, total: int
+    profiles: dict, uid: str, page: int, today: str, page_size: int, pool_keys
 ) -> ListView | None:
-    """群老婆图鉴：全群合计的收集进度；全群都还没有解锁记录时返回 None"""
+    """群老婆图鉴：全群合计的收集进度与解锁记录；全群都还没有解锁记录时返回 None
+
+    第一页是总览：进度、收集最多的人、常遇作品，加最近解锁的 GALLERY_RECENT_N 位。
+    从第二页起只列更早解锁的角色，每页 page_size 位，一直能翻到本群最早解锁的那一位。
+
+    profiles: 群图鉴档案 {用户: 档案}
+    uid: 发指令的人
+    page: 想看的页码，超出范围时取最近的一页，并在内容里说明这个页码不存在
+    pool_keys: 现在图片池里的角色键，拿不到图片列表时为空；进度只算其中有的角色
+    """
     # 每个角色在本群最早的解锁记录：{角色键: (日期, 解锁者)}
     first_unlock = {}
     for owner_id, profile in profiles.items():
@@ -341,57 +395,89 @@ def group_gallery_view(
     if not first_unlock:
         return None
 
-    collectors = rank(profiles, "gallery")
-    top_collectors = collectors[:GALLERY_TOP_N]
-    # 发指令的人自己的名次；已经在前几名里时只做标记，不重复列出
-    me = next((e for e in collectors if e["uid"] == uid), None)
-    me_listed = me is not None and me in top_collectors
-    recent = sorted(
+    # 最近解锁的排在前面
+    unlocks = sorted(
         first_unlock.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True
-    )[:GALLERY_RECENT_N]
-    top_sources = _top_sources(first_unlock)
+    )
+    earlier = max(len(unlocks) - GALLERY_RECENT_N, 0)
+    pages = 1 + (earlier + page_size - 1) // page_size
+    page, page_note = _pick_page(page, pages)
+    if page == 1:
+        shown = unlocks[:GALLERY_RECENT_N]
+        list_title = "最近解锁"
+    else:
+        start = GALLERY_RECENT_N + (page - 2) * page_size
+        shown = unlocks[start : start + page_size]
+        list_title = "更早解锁"
+    next_hint = (
+        f"发送「群老婆图鉴 {page + 1}」查看更早解锁的老婆" if page < pages else ""
+    )
 
-    lines = [
-        "【本群老婆图鉴】",
-        _progress_text("全群已收集", len(first_unlock), total)
-        + f"，{len(collectors)} 人参与",
-        "收集最多：",
-    ]
-    lines += [_rank_line(e, "位", me) for e in top_collectors]
-    if me and not me_listed:
-        lines.append(_my_rank_line(me, "位"))
-    if top_sources:
-        lines.append(_top_sources_text(top_sources))
-    lines.append("最近解锁：")
-    for key, (date, name) in recent:
+    collectors = rank(profiles, "gallery")
+    progress, progress_card, gone = _progress("全群已收集", first_unlock, pool_keys)
+    progress += f"，{len(collectors)} 人参与"
+    stats = [{"label": "参与", "value": str(len(collectors)), "unit": "人"}]
+    if gone:
+        progress += "，" + _gone_text(gone)
+        stats.append(_gone_stat(gone))
+    lines = ["【本群老婆图鉴】", progress]
+    sections = []
+    top_sources = []
+    # 「收集最多」和「常遇作品」只在第一页显示
+    if page == 1:
+        top_collectors = collectors[:GALLERY_TOP_N]
+        # 发指令的人自己的名次；已经在前几名里时只做标记，不重复列出
+        me = next((e for e in collectors if e["uid"] == uid), None)
+        me_listed = me is not None and me in top_collectors
+        top_sources = _top_sources(first_unlock)
+
+        lines.append("收集最多：")
+        lines += [_rank_line(e, "位", me) for e in top_collectors]
+        if me and not me_listed:
+            lines.append(_my_rank_line(me, "位"))
+        if top_sources:
+            lines.append(_top_sources_text(top_sources))
+        medals = [
+            {
+                "rank": e["rank"],
+                "name": e["name"],
+                "value": f"{e['value']} 位",
+                "me": e is me,
+            }
+            for e in top_collectors + ([] if me is None or me_listed else [me])
+        ]
+        sections.append({"kind": "medals", "title": "收集最多", "items": medals})
+
+    if pages > 1:
+        lines.append(f"—— 第 {page}/{pages} 页 ——")
+    if page_note:
+        lines.append(page_note)
+    lines.append(f"{list_title}：")
+    for key, (date, name) in shown:
         lines.append(f"{short_date(date, today)} {format_wife(key)} — {name}")
+    if next_hint:
+        lines.append(next_hint)
 
     grid = [
         _wife_item(key, badge=short_date(date, today), foot=name)
-        for key, (date, name) in recent
+        for key, (date, name) in shown
     ]
-    medals = [
-        {
-            "rank": e["rank"],
-            "name": e["name"],
-            "value": f"{e['value']} 位",
-            "me": e is me,
-        }
-        for e in top_collectors + ([] if me is None or me_listed else [me])
-    ]
+    sections.append({"kind": "grid", "title": list_title, "cols": 5, "items": grid})
+    footer = [f"第 {page} / {pages} 页"] if pages > 1 else []
+    if page_note:
+        footer.append(page_note)
+    if next_hint:
+        footer.append(next_hint)
     card = {
         "accent": "violet",
         "kicker": "GROUP GALLERY",
         "title": "本群老婆图鉴",
-        "progress": _progress_card("全群已收集", len(first_unlock), total),
-        "stats": [{"label": "参与", "value": str(len(collectors)), "unit": "人"}],
+        "progress": progress_card,
+        "stats": stats,
         "tags_title": "常遇作品",
         "tags": [{"text": source, "count": n} for source, n in top_sources],
-        "sections": [
-            {"kind": "medals", "title": "收集最多", "items": medals},
-            {"kind": "grid", "title": "最近解锁", "cols": 5, "items": grid},
-        ],
-        "footer": [],
+        "sections": sections,
+        "footer": footer,
     }
     return ListView("\n".join(lines), card)
 
