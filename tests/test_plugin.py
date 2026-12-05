@@ -4,6 +4,7 @@
 """
 
 import ast
+import asyncio
 import glob
 import json
 import os
@@ -14,6 +15,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from unittest import mock
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 import _stubs
@@ -782,11 +784,15 @@ class LifecycleTest(PluginCase):
 
 
 class FakeListServer:
-    """aiohttp.ClientSession 的替身：图片列表 URL 返回指定的内容"""
+    """aiohttp.ClientSession 的替身：图片列表 URL 返回指定的内容
 
-    def __init__(self, body, status=200):
+    gate 是一个 asyncio.Event 时，请求会一直等到它被 set 才返回，用来模拟很慢的网络。
+    """
+
+    def __init__(self, body, status=200, gate=None):
         self.body = body
         self.status = status
+        self.gate = gate
         self.calls = 0
 
     def __call__(self, *args, **kwargs):
@@ -803,6 +809,8 @@ class FakeListServer:
         return self
 
     async def text(self):
+        if self.gate is not None:
+            await self.gate.wait()
         return self.body
 
 
@@ -854,6 +862,278 @@ class WifePoolTest(PluginCase):
             with open(os.path.join(img_dir, name), "wb") as f:
                 f.write(b"x")
         self.assertEqual(await self.plugin._load_wife_pool(), ["原神!胡桃.JPG"])
+
+
+class DrawPoolTest(PluginCase):
+    """抽老婆、换老婆不等图片列表的网络请求，也不拿着群锁等"""
+
+    NEW_LIST = "img1/新作!新人.jpg\nimg1/新作!路人.png"
+
+    def cache_path(self):
+        return os.path.join(self.data_dir, "config", "wife_list_cache.txt")
+
+    def expire_cache(self):
+        os.utime(self.cache_path(), (0, 0))
+
+    def serve(self, body=NEW_LIST, status=200, blocked=True):
+        """接管图片列表的请求；blocked 时请求一直不返回，直到 server.gate.set()"""
+        server = FakeListServer(body, status, asyncio.Event() if blocked else None)
+        patcher = mock.patch.object(main.aiohttp, "ClientSession", server)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return server
+
+    async def quick(self, *args, **kwargs):
+        """发一条指令，两秒内必须有回复：网络一直不返回时不能跟着卡住"""
+        return await asyncio.wait_for(self.say(*args, **kwargs), 2)
+
+    async def finish_refresh(self, server):
+        server.gate.set()
+        return await self.plugin._list_refresh_task
+
+    async def test_stale_list_is_used_while_refreshing(self):
+        self.expire_cache()
+        server = self.serve()
+        replies, _ = await self.quick("抽老婆")
+        self.assertIn("你今天的老婆是", replies[0])
+        self.assertNotIn("新作", replies[0], "这一次用的是手上的旧列表")
+        self.assertFalse(self.plugin._list_refresh_task.done(), "同时在后台开始刷新")
+        await asyncio.sleep(0)
+        self.assertEqual(server.calls, 1)
+        # 换老婆同样不等
+        replies, _ = await self.quick("换老婆")
+        self.assertIn("你今天的老婆是", replies[0])
+        self.assertEqual(server.calls, 1, "刷新还没结束时不会再发一次请求")
+        # 刷新完成后，下一次就用上新列表
+        lines = await self.finish_refresh(server)
+        self.assertEqual(lines, self.NEW_LIST.split("\n"))
+        self.assertEqual(read_source_file(self.cache_path()), self.NEW_LIST)
+        replies, _ = await self.quick("抽老婆", uid="1002")
+        self.assertIn("来自《新作》的", replies[0])
+        self.assertEqual(server.calls, 1, "缓存已经是新的，不再请求")
+
+    async def test_first_draw_waits_outside_the_lock(self):
+        """一份列表都没有时才等网络，等的时候不占着群锁"""
+        os.remove(self.cache_path())
+        server = self.serve()
+        draw = asyncio.ensure_future(self.say("抽老婆"))
+        other = asyncio.ensure_future(self.say("抽老婆", uid="1002"))
+        await asyncio.sleep(0.05)
+        self.assertFalse(draw.done(), "没有列表可用，只能等")
+        self.assertFalse(self.plugin.get_group_lock(GID).locked())
+        # 同群其他要用锁的指令照常执行
+        replies, _ = await self.quick("切换ntr开关状态", uid="9999")
+        self.assertEqual(replies, ["群友9999，NTR已关闭"])
+        server.gate.set()
+        (replies, _), (others, _) = await asyncio.wait_for(asyncio.gather(draw, other), 2)
+        self.assertIn("来自《新作》的", replies[0])
+        self.assertIn("来自《新作》的", others[0])
+        self.assertEqual(server.calls, 1, "同时等着的人共用一次请求")
+
+    async def test_first_draw_fails_cleanly_without_list(self):
+        os.remove(self.cache_path())
+        self.serve(status=502, blocked=False)
+        replies, _ = await self.quick("抽老婆")
+        self.assertEqual(replies, [texts.HINT_DEFAULTS["fetch_fail"]])
+        self.assertFalse(self.plugin.get_group_lock(GID).locked())
+
+    async def test_failing_list_url_is_not_hit_on_every_draw(self):
+        """图床连不上时照常抽老婆，而且不是每抽一次就去连一遍"""
+        self.expire_cache()
+        before = read_bytes(self.cache_path())
+        server = self.serve(status=502, blocked=False)
+        for uid in ("1001", "1002", "1003", "1004"):
+            replies, _ = await self.quick("抽老婆", uid=uid)
+            self.assertIn("你今天的老婆是", replies[0])
+            await self.plugin._list_refresh_task
+        self.assertEqual(server.calls, 1)
+        self.assertEqual(read_bytes(self.cache_path()), before)
+        # 过了重试间隔才再试一次
+        self.plugin._list_tried_at -= main.LIST_RETRY_SECONDS + 1
+        await self.quick("抽老婆", uid="1005")
+        await self.plugin._list_refresh_task
+        self.assertEqual(server.calls, 2)
+
+    async def test_fresh_cache_and_local_gallery_never_refresh(self):
+        server = self.serve(blocked=False)
+        await self.quick("抽老婆")
+        self.assertIsNone(self.plugin._list_refresh_task)
+        # 有本地图库时只用本地图库，缓存过期也不联网
+        self.expire_cache()
+        with open(os.path.join(self.data_dir, "img", "wife", "本地!本地人.png"), "wb") as f:
+            f.write(b"x")
+        replies, _ = await self.quick("抽老婆", uid="1002")
+        self.assertIn("来自《本地》的本地人", replies[0])
+        self.assertEqual(server.calls, 0)
+
+    async def test_change_wife_never_returns_the_same_character(self):
+        self.write_pool(["img1/甲!一号.jpg", "img1/甲!一号.png", "img1/乙!二号.jpg"])
+        await self.say("抽老婆")
+        for _ in range(3):
+            before = storage.wife_key(self.plugin.load_group_config(GID)["1001"]["img"])
+            replies, _ = await self.say("换老婆")
+            after = storage.wife_key(self.plugin.load_group_config(GID)["1001"]["img"])
+            self.assertNotEqual(before, after, replies)
+
+    async def test_cleanup_waits_for_the_new_list(self):
+        """清理图鉴要以最新的列表为准，所以它会等刷新结束"""
+        self.expire_cache()
+        self.write_profiles({"1001": {"nick": "甲", "wives": {"新作!新人": TODAY}, "stats": {}}})
+        server = self.serve()
+        preview = asyncio.ensure_future(self.say("清理图鉴", uid="9999"))
+        await asyncio.sleep(0.05)
+        self.assertFalse(preview.done())
+        server.gate.set()
+        replies, _ = await asyncio.wait_for(preview, 2)
+        self.assertIn("没有需要清理的旧记录", replies[0])
+
+    async def test_terminate_cancels_refresh(self):
+        self.expire_cache()
+        self.serve()
+        await self.quick("抽老婆")
+        task = self.plugin._list_refresh_task
+        self.assertFalse(task.done())
+        await self.plugin.terminate()
+        self.assertTrue(task.cancelled())
+
+
+class DailyFileTest(PluginCase):
+    """当天的老婆记录文件读不出来时，不能当成空的继续，否则保存时会把全群的老婆冲掉"""
+
+    BUSY = "数据暂时读不出来，这次没有处理，请稍后再试~"
+
+    def seed(self):
+        self.write_wives({"1001": POOL[0], "1002": POOL[2], "1003": POOL[3]})
+
+    def wives_path(self):
+        return os.path.join(self.data_dir, "config", f"{GID}.json")
+
+    def locked_file(self):
+        """让老婆记录文件读不出来（像是被别的程序占用），其他文件照常"""
+        path = self.wives_path()
+        real_open = open
+
+        def flaky(file, mode="r", *args, **kwargs):
+            if os.path.abspath(str(file)) == os.path.abspath(path) and "r" in mode:
+                raise PermissionError(13, "file is locked", path)
+            return real_open(file, mode, *args, **kwargs)
+
+        return mock.patch.object(storage, "open", flaky, create=True)
+
+    async def test_nothing_is_changed_while_unreadable(self):
+        await self.say("交换老婆", uid="1002", at=("1003",))
+        before = read_bytes(self.wives_path())
+
+        def counters():
+            """各人已用的次数；指令开头顺手建的空群条目不算改动"""
+            used = {k: {g: r for g, r in v.items() if r} for k, v in self.plugin.records.items()}
+            return json.dumps(used, sort_keys=True)
+
+        records = counters()
+        requests = json.dumps(self.plugin.swap_requests, sort_keys=True)
+        commands = [
+            ("抽老婆", "1009", ()),
+            ("抽老婆", "1001", ()),
+            ("换老婆", "1001", ()),
+            ("牛老婆", "1001", ("1002",)),
+            ("牛老婆 群友1002", "1001", ()),
+            ("复仇", "1002", ()),
+            ("交换老婆", "1001", ("1002",)),
+            ("同意交换", "1003", ("1002",)),
+            ("查老婆", "1001", ()),
+            ("查老婆", "1001", ("1002",)),
+            ("群老婆", "1001", ()),
+            ("查看交换请求", "1002", ()),
+        ]
+        with self.locked_file():
+            for command, uid, at in commands:
+                replies, _ = await self.say(command, uid=uid, at=at, roll=0.0)
+                self.assertEqual(replies, [self.BUSY], command)
+                self.assertFalse(self.plugin.get_group_lock(GID).locked(), command)
+        self.assertEqual(read_bytes(self.wives_path()), before, "文件保持原样")
+        # 次数没有被扣，交换请求也还在
+        self.assertEqual(counters(), records)
+        self.assertEqual(json.dumps(self.plugin.swap_requests, sort_keys=True), requests)
+        self.assertFalse(os.path.exists(self.wives_path() + ".broken"))
+
+        # 文件能读了之后一切照常，大家的老婆都还在
+        replies, _ = await self.say("抽老婆", uid="1009")
+        self.assertIn("你今天的老婆是", replies[0])
+        self.assertEqual(set(self.plugin.load_group_config(GID)), {"1001", "1002", "1003", "1009"})
+        replies, _ = await self.say("同意交换", uid="1003", at=("1002",))
+        self.assertIn("交换成功", replies[0])
+
+    async def test_commands_that_do_not_read_the_file_still_work(self):
+        self.write_profiles(make_profiles({"1001": 3}))
+        with self.locked_file():
+            for command in ("老婆帮助", "老婆图鉴", "群老婆图鉴", "老婆排行"):
+                replies, _ = await self.say(command)
+                self.assertNotEqual(replies, [self.BUSY], command)
+                self.assertTrue(replies, command)
+
+    async def test_corrupt_file_is_kept_as_broken(self):
+        with open(self.wives_path(), "w", encoding="utf-8") as f:
+            f.write("{这不是 JSON")
+        replies, _ = await self.say("抽老婆", uid="1009")
+        self.assertIn("你今天的老婆是", replies[0])
+        self.assertEqual(read_source_file(self.wives_path() + ".broken"), "{这不是 JSON")
+        self.assertEqual(set(self.plugin.load_group_config(GID)), {"1009"})
+
+    async def test_message_is_customizable(self):
+        self.plugin.reply_texts["data_busy"] = "稍等一下再来"
+        with self.locked_file():
+            replies, _ = await self.say("抽老婆")
+        self.assertEqual(replies, ["稍等一下再来"])
+
+
+class ImageUrlTest(PluginCase):
+    BASE = "http://127.0.0.1:9/"
+
+    def url_of(self, img):
+        component = self.plugin._build_image_component(img)
+        self.assertEqual(component.kind, "url")
+        return component.value
+
+    async def test_special_characters_are_escaped(self):
+        img = "img1/作品#1!角色?a%b c.jpg"
+        url = self.url_of(img)
+        self.assertEqual(
+            url, self.BASE + "img1/%E4%BD%9C%E5%93%81%231!%E8%A7%92%E8%89%B2%3Fa%25b%20c.jpg"
+        )
+        # 转义之后地址里不再有会截断它的字符，% 后面都跟着两位十六进制
+        tail = url[len(self.BASE) :]
+        self.assertFalse(set("#? ") & set(tail))
+        self.assertIsNone(re.search(r"%(?![0-9A-F]{2})", tail))
+        self.assertEqual(unquote(url), self.BASE + img)
+        # 和卡片里下载缩略图用的是同一个地址
+        self.assertEqual(url, render.image_url(self.BASE, img))
+
+    async def test_every_name_round_trips(self):
+        names = [
+            "img1/86 -不存在的战区-!芙拉蒂蕾娜·米利杰.jpg",
+            "img1/艾尔登法环!米凯拉&托莉娜.jpg",
+            "img1/Fate!阿尔托莉雅·潘德拉贡(lancer).png",
+            "img2/突然＊恋人!北大路可怜.webp",
+            "img2/战舰少女R!列克星敦（CV-16）.jpg",
+        ]
+        for img in names:
+            url = self.url_of(img)
+            self.assertTrue(url.isascii(), img)
+            self.assertNotIn(" ", url)
+            self.assertEqual(unquote(url), self.BASE + img)
+
+    async def test_wife_message_uses_escaped_url(self):
+        self.write_pool(["img1/作品#1!角色.jpg"])
+        _, event = await self.say("抽老婆")
+        image = event.replies[0].chain[-1]
+        self.assertEqual(image.value, self.BASE + "img1/%E4%BD%9C%E5%93%81%231!%E8%A7%92%E8%89%B2.jpg")
+
+    async def test_local_file_is_sent_as_file(self):
+        path = os.path.join(self.data_dir, "img", "wife", "作品#1!角色.png")
+        with open(path, "wb") as f:
+            f.write(b"x")
+        component = self.plugin._build_image_component("作品#1!角色.png")
+        self.assertEqual((component.kind, component.value), ("file", os.path.abspath(path)))
 
 
 class CommandMatchTest(PluginCase):

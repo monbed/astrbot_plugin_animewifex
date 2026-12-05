@@ -20,6 +20,13 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
 MAX_IMAGE_NAME = 255
 
 
+class DataUnreadable(Exception):
+    """数据文件存在，但暂时读不出来（被占用、没有权限等）
+
+    这时不能把它当成「没有数据」接着往下做：那样做完再保存，就把文件里原有的内容冲掉了。
+    """
+
+
 def get_today(tz: ZoneInfo) -> str:
     """获取指定时区的当前日期字符串"""
     return datetime.now(tz).date().isoformat()
@@ -37,7 +44,7 @@ def seconds_until_next_midnight(tz: ZoneInfo) -> float:
 def load_json(path: str, durable: bool = False) -> dict:
     """安全加载 JSON 文件，文件不存在或内容无效时返回空字典
 
-    durable 用于长期累积、丢了无法重建的数据（如图鉴档案），此时：
+    durable 用于读出来之后还会写回去、不能被空数据冲掉的文件（图鉴档案、当天的老婆记录），此时：
     - 内容无法解析的文件改名为 .broken 保留，避免随后的保存把它彻底覆盖；
     - 文件存在但读不出来（被占用、权限等临时故障）时抛出 OSError，
       调用方不能把这种情况当成「没有数据」再写回去。
@@ -54,7 +61,7 @@ def load_json(path: str, durable: bool = False) -> dict:
         return {}
     except OSError:
         if durable:
-            logger.error(f"读取 JSON 文件失败: {path}")
+            logger.error(f"读取 JSON 文件失败: {path}", exc_info=True)
             raise
         logger.error(f"读取 JSON 文件失败，将以空数据载入: {path}")
         return {}

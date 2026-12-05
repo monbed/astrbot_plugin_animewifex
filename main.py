@@ -32,6 +32,7 @@ from .render import (
     store_card,
 )
 from .storage import (
+    DataUnreadable,
     apply_gallery_cleanup,
     backup_file,
     format_wife,
@@ -88,8 +89,10 @@ CLASH_MAX_NAMES = 5
 CLEANUP_EXAMPLES = 5
 # 清理图鉴的预览在这么多秒内有效：「清理图鉴 确认」只执行这段时间里预览过的方案
 CLEANUP_CONFIRM_SECONDS = 600
-# 图片列表缓存的有效期（秒），过期后下次用到时重新获取
+# 图片列表缓存的有效期（秒），过期后下次抽老婆时在后台重新获取
 LIST_CACHE_SECONDS = 3600
+# 后台刷新图片列表的最短间隔（秒）：图床连不上时，不让每一次抽老婆都去连一遍
+LIST_RETRY_SECONDS = 60
 
 # 指令后面允许带的参数种类，用于判断一句话是不是指令（闲聊里碰巧以指令开头的不算）
 ARG_NONE = "none"  # 不带文字参数（可以 @人）
@@ -124,6 +127,9 @@ class WifePlugin(Star):
         # {群: (预览过的清理方案, 预览的时间)}，见 clean_gallery
         self._cleanup_previews = {}
         self._daily_cleanup_task = None
+        # 正在刷新图片列表的任务，以及最近一次开始刷新的时间（time.monotonic）
+        self._list_refresh_task = None
+        self._list_tried_at = None
 
     async def initialize(self):
         """插件加载完成后启动每天零点的清理任务
@@ -375,8 +381,17 @@ class WifePlugin(Star):
         save_json(self.ntr_status_file, self.ntr_statuses)
 
     def load_group_config(self, group_id: str) -> dict:
-        """加载群组配置，旧版列表格式的老婆数据自动迁移为字典，无法识别的条目丢弃"""
-        raw = load_json(os.path.join(self.config_dir, f"{group_id}.json"))
+        """加载群组配置，旧版列表格式的老婆数据自动迁移为字典，无法识别的条目丢弃
+
+        文件存在但暂时读不出来（被占用等）时抛出 DataUnreadable，由 on_all_messages
+        统一回复「稍后再试」：当成空数据继续的话，下一次保存会把全群今天的老婆冲掉。
+        内容损坏的文件改名为 .broken 保留。
+        """
+        path = os.path.join(self.config_dir, f"{group_id}.json")
+        try:
+            raw = load_json(path, durable=True)
+        except OSError as exc:
+            raise DataUnreadable(path) from exc
         cfg = {}
         for uid, data in raw.items():
             wife = migrate_wife_data(data)
@@ -625,9 +640,14 @@ class WifePlugin(Star):
             return
 
         cmd = self._match_command(self._clean_text(event))
-        if cmd:
+        if not cmd:
+            return
+        try:
             async for res in self.commands[cmd](event):
                 yield res
+        except DataUnreadable:
+            # 各条指令都是先读数据、再改动和回复，读不出来时什么都还没做；原因已记进日志
+            yield event.plain_result(self._say("data_busy"))
 
     # ==================== 抽老婆与查询 ====================
 
@@ -638,12 +658,14 @@ class WifePlugin(Star):
         nick = event.get_sender_name()
         today = get_today(self.tz)
 
+        # 图片列表在加锁之前取：需要等网络时，不让本群的其他指令跟着排队
+        pool = await self._wife_pool_for_draw()
         notes = []
         async with self.get_group_lock(gid):
             cfg = self.load_group_config(gid)
 
             if not has_today_wife(cfg, uid, today):
-                img = await self._fetch_wife_image()
+                img = self._pick_wife(pool)
                 if img:
                     cfg[uid] = {"img": img, "date": today, "owner": nick}
                     self.save_group_config(gid, cfg)
@@ -682,11 +704,11 @@ class WifePlugin(Star):
         text = self._say("query", 昵称=owner, **self._wife_values(img))
         yield self._plain(event.chain_result(self._build_chain(text, img)))
 
-    async def _load_wife_pool(self, refresh: bool = True) -> list[str]:
-        """获取可抽取的图片标识列表，依次尝试：本地图库 → 有效缓存 → 网络列表 → 过期缓存兜底
+    def _read_wife_pool(self) -> tuple[list[str], bool]:
+        """读出手上现有的图片标识列表，返回 (列表, 是否该刷新了)；不联网
 
-        refresh 为 False 时不发起网络请求，有缓存就直接用（即使已过期），
-        供图鉴统计总数等只读场景使用，避免为显示一个数字等待网络。
+        本地图库里有图片时只用本地图库，不需要刷新；否则用图片列表的缓存，
+        缓存超过有效期或还没有缓存时该刷新了。
         不像图片文件名的条目不会进入图片池，见 is_image_name。
         """
         try:
@@ -695,7 +717,7 @@ class WifePlugin(Star):
                     e.name for e in entries if e.is_file() and is_image_name(e.name)
                 ]
             if local_imgs:
-                return local_imgs
+                return local_imgs, False
         except OSError:
             pass
 
@@ -710,18 +732,60 @@ class WifePlugin(Star):
                     cached_lines, _ = parse_image_list(f.read())
             except (OSError, UnicodeDecodeError):
                 pass
+        return cached_lines, cache_expired or not cached_lines
 
-        if not refresh or (not cache_expired and cached_lines):
-            return cached_lines
+    async def _load_wife_pool(self, refresh: bool = True) -> list[str]:
+        """获取图片标识列表，依次尝试：本地图库 → 有效缓存 → 网络列表 → 过期缓存兜底
 
-        lines = await self._download_image_list()
+        缓存过期时会等网络返回，用于要以最新列表为准的场合（清理图鉴）；不要在群锁里调用。
+        refresh 为 False 时不发起网络请求，有缓存就直接用（即使已过期），
+        供图鉴统计总数等只读场景使用，避免为显示一个数字等待网络。
+        抽老婆用的是 _wife_pool_for_draw。
+        """
+        lines, stale = self._read_wife_pool()
+        if not refresh or not stale:
+            return lines
+        return await asyncio.shield(self._start_list_refresh()) or lines
+
+    async def _wife_pool_for_draw(self) -> list[str]:
+        """抽老婆、换老婆用的图片标识列表：手上有列表就马上用，不等网络
+
+        缓存过期时照样用旧列表，同时在后台刷新，下一次抽老婆就能用上新的；
+        图床连不上时也不影响抽老婆。只有一份列表都没有（刚安装）时才等网络返回。
+        要在加群锁之前调用，这样等网络的时候不会卡住本群的其他指令。
+        """
+        lines, stale = self._read_wife_pool()
+        if not stale:
+            return lines
         if not lines:
-            return cached_lines
-        # 缓存写入失败不影响本次结果
-        try:
-            save_text(self.wife_list_cache_file, "\n".join(lines))
-        except OSError:
-            pass
+            return await asyncio.shield(self._start_list_refresh())
+        tried = self._list_tried_at
+        if tried is None or time.monotonic() - tried >= LIST_RETRY_SECONDS:
+            self._start_list_refresh()
+        return lines
+
+    def _start_list_refresh(self) -> asyncio.Task:
+        """开始刷新图片列表，返回刷新任务；已经有一个在进行时直接返回它
+
+        任务的结果是新的图片标识列表，没取到时为空列表。等结果的一方用 asyncio.shield
+        包住，自己被取消时不会连带取消大家共用的这个任务。
+        """
+        task = self._list_refresh_task
+        if task is None or task.done():
+            self._list_tried_at = time.monotonic()
+            task = asyncio.create_task(self._refresh_wife_list())
+            self._list_refresh_task = task
+        return task
+
+    async def _refresh_wife_list(self) -> list[str]:
+        """下载图片列表并写进缓存，返回新列表；没取到时返回空列表，缓存保持原样"""
+        lines = await self._download_image_list()
+        if lines:
+            # 缓存写入失败不影响本次结果
+            try:
+                save_text(self.wife_list_cache_file, "\n".join(lines))
+            except OSError:
+                pass
         return lines
 
     async def _download_image_list(self) -> list[str]:
@@ -752,13 +816,13 @@ class WifePlugin(Star):
             logger.warning(f"图片列表里有 {dropped} 行不是图片文件名，已忽略")
         return lines
 
-    async def _fetch_wife_image(self, exclude_key: str | None = None) -> str | None:
+    @staticmethod
+    def _pick_wife(pool: list[str], exclude_key: str | None = None) -> str | None:
         """从图片池中随机抽取一张老婆图片，图片池为空时返回 None
 
         exclude_key: 不想抽到的角色键（换老婆时传当前老婆，避免换来换去还是同一位）；
         图片池里只有这一位时仍然返回她。
         """
-        pool = await self._load_wife_pool()
         if exclude_key:
             others = [img for img in pool if wife_key(img) != exclude_key]
             pool = others or pool
@@ -796,7 +860,8 @@ class WifePlugin(Star):
             path = self._local_image_path(img)
             if path:
                 return Image.fromFileSystem(path)
-            return Image.fromURL(self.image_base_url + img)
+            # 文件名里的 #、?、% 等要转义，否则地址会从这些字符处被截断，图片发不出来
+            return Image.fromURL(image_url(self.image_base_url, img))
         except Exception:
             return None
 
@@ -1316,6 +1381,8 @@ class WifePlugin(Star):
         nick = event.get_sender_name()
         today = get_today(self.tz)
 
+        # 图片列表在加锁之前取：需要等网络时，不让本群的其他指令跟着排队
+        pool = await self._wife_pool_for_draw()
         replies = []
         # 次数检查、自增与更换老婆在同一临界区内完成，避免并发绕过每日上限
         async with self.get_group_lock(gid):
@@ -1338,8 +1405,8 @@ class WifePlugin(Star):
             else:
                 # 先抽到新老婆再替换；抽取失败时老婆和次数都保持不动。
                 # 不会再抽到现在这位，否则白白消耗一次次数
-                img = await self._fetch_wife_image(
-                    exclude_key=wife_key(cfg[uid].get("img"))
+                img = self._pick_wife(
+                    pool, exclude_key=wife_key(cfg[uid].get("img"))
                 )
                 if not img:
                     replies.append(
@@ -1933,11 +2000,12 @@ class WifePlugin(Star):
             logger.info(f"已清理 {removed} 张不再使用的老婆缩略图")
 
     async def terminate(self):
-        """插件卸载时停止后台任务"""
-        task = getattr(self, "_daily_cleanup_task", None)
-        if task and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        """插件卸载时停止后台任务：每天零点的清理，以及可能正在进行的图片列表刷新"""
+        for name in ("_daily_cleanup_task", "_list_refresh_task"):
+            task = getattr(self, name, None)
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
