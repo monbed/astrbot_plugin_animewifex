@@ -375,6 +375,20 @@ select {
   font-size: 13px;
 }
 
+/* 群数据页：左边是分区页签，右边是「删除群数据」 */
+.subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.subbar .tabs.sub {
+  margin: 0;
+}
+
 /* ---------- 面板与分区标题 ---------- */
 
 .panel {
@@ -1223,6 +1237,11 @@ h3 {
 }
 
 /* ---------- 本地图片 ---------- */
+
+/* 「与图床同步」那一行夹在上面的说明框和下面的上传框之间：上下留一样的空，竖直居中 */
+.syncbar {
+  margin: 12px 0;
+}
 
 .dropzone {
   display: flex;

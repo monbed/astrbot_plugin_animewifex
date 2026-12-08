@@ -920,21 +920,34 @@ class QQOfficialTest(PluginCase):
         replies, _ = await self.qq("查老婆", self.U2)
         self.assertIn("群友E1F0的老婆是", replies[0])
 
-    async def test_replies_are_plain_text_with_at_components(self):
+    async def test_send_format_is_left_to_astrbot(self):
+        """插件不声明回复按纯文本还是 Markdown 发，交给 AstrBot 的适配器按默认处理
+
+        QQ 官方机器人的适配器默认按 Markdown 发文字，群里的 @ 只在 Markdown 消息里生效：
+        v2.5.0 曾把回复强制成纯文本，@ 显示成了一串标记（实测）。
+        """
         await self.qq("抽老婆", self.U1)
         await self.qq("抽老婆", self.U2)
         replies, event = await self.qq("交换老婆", self.U1, at=(self.U2,))
-        # QQ 官方的适配器会把 At 组件发成 @ 标记
+        # QQ 官方的适配器会把 At 组件发成 <qqbot-at-user id="…" />
         self.assertEqual([type(c).__name__ for c in event.replies[0].chain], ["Plain", "At", "Plain"])
         self.assertEqual(event.replies[0].chain[1].qq, self.U2)
-        # 文字按纯文本发，不走 Markdown
-        self.assertIs(event.replies[0].markdown, False)
-        _, event = await self.qq("老婆帮助", self.U1, platform="qq_official_webhook")
-        self.assertTrue(event.replies)
-        self.assertTrue(all(reply.markdown is False for reply in event.replies))
-        # 别的平台不去声明
-        _, event = await self.say("老婆帮助")
-        self.assertTrue(all(reply.markdown is None for reply in event.replies))
+        seen = list(event.replies)
+        _, event = await self.qq("拒绝交换", self.U2, at=(self.U1,))
+        seen += event.replies
+        _, event = await self.qq("牛老婆", self.U2, at=(self.U1,), roll=0.0)
+        with_at = [r for r in event.replies if any(isinstance(c, _stubs.At) for c in r.chain)]
+        self.assertEqual(len(with_at), 1)
+        for reply in event.replies:
+            has_at = any(isinstance(c, _stubs.At) for c in reply.chain)
+            # @ 和图片不在同一条消息里：图片消息里的文字不解析 @ 标记
+            self.assertFalse(has_at and any(getattr(c, "kind", None) for c in reply.chain))
+        seen += event.replies
+        for text, platform in (("老婆帮助", "qq_official_webhook"), ("查老婆", "qq_official")):
+            _, event = await self.qq(text, self.U2, platform=platform)
+            self.assertTrue(event.replies)
+            seen += event.replies
+        self.assertTrue(all(reply.markdown is None for reply in seen))
 
     async def fail_reset(self, bot, **kwargs):
         await self.qq("抽老婆", self.U1, **{k: v for k, v in kwargs.items() if k != "platform"})
@@ -1008,6 +1021,20 @@ class QQOfficialTest(PluginCase):
             replies, _ = await self.fail_reset(bot)
         self.assertIn("这次没禁成", replies[0])
         self.assertEqual(bot.requests, [])
+
+    async def test_group_mute_timeout_is_not_reported_as_muted(self):
+        """qq-botpy 请求超时时不抛异常、只返回 None：群里的禁言接口成功时返回 {}，None 不算成功"""
+        with self.fake_botpy():
+            replies, _ = await self.fail_reset(_stubs.QQOfficialClient(timeout=True))
+        self.assertIn("本来要禁言300秒，这次没禁成", replies[0])
+
+    async def test_guild_mute_success_returns_nothing(self):
+        """频道的禁言成功时 qq-botpy 给出的就是 None：没有报错即算成功，不能当成超时"""
+        bot = _stubs.QQOfficialClient()
+        with self.fake_botpy():
+            replies, _ = await self.fail_reset(bot, gid="634012345", guild="1122334455667788")
+        self.assertIn("被禁言300秒", replies[0])
+        self.assertEqual(len(bot.muted), 1)
 
     async def test_no_mute_when_duration_is_zero(self):
         self.plugin.reset_mute_duration = 0
@@ -2176,6 +2203,92 @@ class WebPanelTest(WebCase):
         for enabled in (None, "false", 0):
             response = await self.call("ntr", body={"gid": GID, "enabled": enabled})
             self.assertEqual(response.status_code, 400)
+
+    async def test_delete_group_data(self):
+        """删除一个群的全部数据：文件、备份、各类记录都删掉，别的群和本地图片不动"""
+        other = "777"
+        # 两个群都有次数、交换请求和开关；本群另有清理图鉴留下的备份和损坏留档
+        for gid in (GID, other):
+            await self.say("抽老婆", uid="2001", gid=gid)
+            await self.say("抽老婆", uid="2002", gid=gid)
+            await self.say("牛老婆", uid="2001", at=("2002",), roll=0.99, gid=gid)
+            await self.say("交换老婆", uid="2001", at=("2002",), gid=gid)
+            await self.ok("ntr", body={"gid": gid, "enabled": False})
+        for suffix in (".20260101-000000.bak", ".broken"):
+            with open(self.profile_path() + suffix, "w", encoding="utf-8") as f:
+                f.write("{}")
+        # 群号是别的群号的开头：不能连带删掉
+        longer = os.path.join(self.data_dir, "config", f"{GID}0.json")
+        with open(longer, "w", encoding="utf-8") as f:
+            json.dump({"1": {"img": POOL[0], "date": TODAY, "owner": "x"}}, f)
+        image = os.path.join(self.data_dir, "img", "wife", "原神!胡桃.jpg")
+        with open(image, "wb") as f:
+            f.write(tiny_png())
+        self.plugin._cleanup_previews[GID] = ("plan", 0)
+        plugin = self.plugin
+        self.assertTrue(all(GID in plugin.records[key] for key in ("ntr", "swap")))
+
+        # 没有确认、群不存在时不执行
+        for body, status in (
+            ({"gid": GID}, 400),
+            ({"gid": GID, "confirm": "true"}, 400),
+            ({"gid": "999", "confirm": True}, 404),
+            ({"gid": "../config/records", "confirm": True}, 404),
+            ({"confirm": True}, 404),
+        ):
+            response = await self.call("group/delete", body=body)
+            self.assertEqual(response.status_code, status, body)
+        self.assertTrue(os.path.isfile(self.profile_path()))
+
+        data = await self.ok("group/delete", body={"gid": GID, "confirm": True})
+        # 老婆记录、图鉴档案、一份备份、一份损坏留档
+        self.assertEqual(data, {"deleted": True, "files": 4, "failed": []})
+        listing = lambda name: sorted(os.listdir(os.path.join(self.data_dir, name)))  # noqa: E731
+        self.assertEqual(
+            listing("config"),
+            sorted([f"{other}.json", f"{GID}0.json", "ntr_status.json", "records.json",
+                    "swap_requests.json", "wife_list_cache.txt"]),
+        )
+        self.assertEqual(listing("profile"), [f"{other}.json"])
+        for key, recs in plugin.records.items():
+            self.assertNotIn(GID, recs, key)
+        self.assertEqual(sorted(plugin.records["ntr"]), [other])
+        self.assertEqual(sorted(plugin.swap_requests), [other])
+        self.assertEqual(plugin.ntr_statuses, {other: False})
+        self.assertNotIn(GID, plugin._cleanup_previews)
+        # 落盘的内容也没有这个群了
+        for name in ("records.json", "swap_requests.json", "ntr_status.json"):
+            self.assertNotIn(f'"{GID}"', read_source_file(os.path.join(self.data_dir, "config", name)), name)
+        self.assertTrue(os.path.isfile(image))
+
+        # 面板上不再有这个群；别的群照旧
+        groups = [g["gid"] for g in (await self.ok("overview"))["groups"]]
+        self.assertEqual(groups, [other, f"{GID}0"])
+        self.assertEqual((await self.call("group", {"gid": GID})).status_code, 404)
+        self.assertFalse((await self.ok("group", {"gid": other}))["ntr_on"])
+        self.assertEqual((await self.call("group/delete", body={"gid": GID, "confirm": True})).status_code, 404)
+
+        # 这个群再用时从空数据开始，牛老婆功能回到默认的开启
+        replies, _ = await self.say("老婆图鉴", uid="1001")
+        self.assertNotIn("胡桃", replies[0])
+        replies, _ = await self.say("抽老婆", uid="1001")
+        self.assertIn("图鉴已收集 1 位", replies[0])
+        self.assertTrue((await self.ok("group", {"gid": GID}))["ntr_on"])
+
+    async def test_delete_group_reports_files_it_could_not_remove(self):
+        real_remove = os.remove
+
+        def remove(path):
+            if os.path.dirname(path).endswith("profile"):
+                raise PermissionError("locked")
+            real_remove(path)
+
+        with mock.patch("os.remove", remove):
+            data = await self.ok("group/delete", body={"gid": GID, "confirm": True})
+        self.assertEqual(data, {"deleted": False, "files": 1, "failed": [f"{GID}.json"]})
+        # 没删掉的图鉴还在，群也还在列表里
+        self.assertTrue(os.path.isfile(self.profile_path()))
+        self.assertEqual([g["gid"] for g in (await self.ok("overview"))["groups"]], [GID])
 
     async def test_reset(self):
         for _ in range(3):

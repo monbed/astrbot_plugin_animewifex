@@ -568,9 +568,16 @@ function groupsView() {
     h("div", { class: "groups" }, chips),
     groupStats(group),
     h(
-      "nav",
-      { class: "tabs sub" },
-      SECTIONS.map(([id, label]) => tabButton(id, label, state.section, selectSection)),
+      "div",
+      { class: "subbar" },
+      h(
+        "nav",
+        { class: "tabs sub" },
+        SECTIONS.map(([id, label]) => tabButton(id, label, state.section, selectSection)),
+      ),
+      button("删除群数据", () => deleteGroupDialog(group), "small danger", {
+        title: `删除群 ${group.gid} 在本插件中的全部数据`,
+      }),
     ),
     {
       wives: wivesSection,
@@ -1213,7 +1220,7 @@ function localView() {
       h("p", { class: local.images ? "notice" : "notice warn" }, localNotice(local)),
       h(
         "div",
-        { class: "row mt" },
+        { class: "row syncbar" },
         local.syncing
           ? [
               h("span", { class: "chip on" }, "正在与图床同步"),
@@ -1392,39 +1399,43 @@ async function deleteLocal(items) {
   await afterLocalChange();
 }
 
-// 「全部删除」里，勾选确认之后要等这么多秒才能点删除
-const CLEAR_COUNTDOWN = 5;
+// 带风险提示的确认弹窗里，勾选确认之后要等这么多秒才能点确认
+const RISK_COUNTDOWN = 5;
 
 /**
- * 删除全部本地图片。删除不能撤销，而且一次就是整个图库，所以比普通的确认多两道：
- * 先勾选「我已理解该操作不可恢复」，勾选后倒计时 CLEAR_COUNTDOWN 秒，删除按钮才能点。
+ * 不能撤销、一次影响一大片数据的操作用的确认弹窗，比普通的确认多两道：
+ * 先勾选「我已理解该操作不可恢复」，勾选后倒计时 RISK_COUNTDOWN 秒，确认按钮才能点。
  * 取消勾选会停掉倒计时，再勾选时重新开始。
+ *
+ * lines 是弹窗里的说明（字符串或元素，空的略过）；label 是确认按钮上的字；
+ * run() 在点了确认之后执行，执行期间弹窗关不掉，出错时提示错误。
+ * 返回的 Promise 在弹窗关掉时给出「有没有执行过 run」。
  */
-function clearLocalDialog(local) {
+function riskDialog({ title, lines, label, run }) {
   let timer = 0;
   let busy = false;
-  showDialog(
+  return showDialog(
     (close) => {
       const check = h("input", { type: "checkbox" });
       const status = h("p", { class: "hint" });
-      const confirm = button("全部删除", run, "danger solid", { disabled: true });
+      const confirm = button(label, submit, "danger solid", { disabled: true });
       const cancel = button("取消", () => close());
 
       function show(left) {
         confirm.disabled = busy || !check.checked || left > 0;
-        confirm.textContent = check.checked && left > 0 ? `全部删除（${left}）` : "全部删除";
-        if (!check.checked) status.textContent = `勾选后开始 ${CLEAR_COUNTDOWN} 秒倒计时。`;
-        else if (left > 0) status.textContent = `${left} 秒后可以点击「全部删除」。`;
-        else status.textContent = "倒计时结束，可以点击「全部删除」。";
+        confirm.textContent = check.checked && left > 0 ? `${label}（${left}）` : label;
+        if (!check.checked) status.textContent = `勾选后开始 ${RISK_COUNTDOWN} 秒倒计时。`;
+        else if (left > 0) status.textContent = `${left} 秒后可以点击「${label}」。`;
+        else status.textContent = `倒计时结束，可以点击「${label}」。`;
       }
 
       check.addEventListener("change", () => {
         clearInterval(timer);
         if (!check.checked) {
-          show(CLEAR_COUNTDOWN);
+          show(RISK_COUNTDOWN);
           return;
         }
-        let left = CLEAR_COUNTDOWN;
+        let left = RISK_COUNTDOWN;
         show(left);
         timer = setInterval(() => {
           left -= 1;
@@ -1433,7 +1444,7 @@ function clearLocalDialog(local) {
         }, 1000);
       });
 
-      async function run() {
+      async function submit() {
         if (busy || confirm.disabled) return;
         busy = true;
         check.disabled = true;
@@ -1441,21 +1452,7 @@ function clearLocalDialog(local) {
         confirm.disabled = true;
         confirm.textContent = "正在删除…";
         try {
-          const result = await bridge.apiPost("local/clear", {
-            confirm: true,
-            count: local.images,
-          });
-          thumbCache.clear();
-          thumbTried.clear();
-          state.localSelected.clear();
-          if (result.failed) {
-            toast(
-              `已删除 ${result.removed} 张，另有 ${result.failed} 张删除失败，原因见 AstrBot 日志`,
-              true,
-            );
-          } else {
-            toast(`已删除全部 ${result.removed} 张本地图片，抽老婆恢复使用图床`);
-          }
+          await run();
         } catch (error) {
           toast(errorText(error), true);
         }
@@ -1463,29 +1460,10 @@ function clearLocalDialog(local) {
         close(true);
       }
 
-      show(CLEAR_COUNTDOWN);
+      show(RISK_COUNTDOWN);
       return [
-        h("h2", null, "删除全部本地图片"),
-        h(
-          "p",
-          null,
-          `将删除本地图片中的全部 ${local.images} 张图片（${local.characters} 位角色，` +
-            `占用 ${formatBytes(local.bytes)}）。`,
-        ),
-        h(
-          "p",
-          null,
-          "删除后抽老婆恢复使用图床的图片列表。图鉴中已解锁的记录不受影响；" +
-            "img/wife 目录中的子目录和非图片文件不会被删除。",
-        ),
-        local.used
-          ? h(
-              "p",
-              null,
-              `其中 ${local.used} 张当天已被群成员抽到，删除后当天查老婆时改用图床中的同名图片；` +
-                "图床中没有时只发送文字。",
-            )
-          : null,
+        h("h2", null, title),
+        lines.filter(Boolean).map((line) => (line.nodeType ? line : h("p", null, line))),
         h(
           "div",
           { class: "notice warn risk" },
@@ -1498,11 +1476,88 @@ function clearLocalDialog(local) {
       ];
     },
     { locked: () => busy },
-  ).then(async (requested) => {
+  ).then((requested) => {
     clearInterval(timer);
-    // 发出过删除请求（不论成功与否）才需要重新获取本地图片页
-    if (requested) await afterLocalChange();
+    return Boolean(requested);
   });
+}
+
+/** 删除全部本地图片 */
+async function clearLocalDialog(local) {
+  const requested = await riskDialog({
+    title: "删除全部本地图片",
+    label: "全部删除",
+    lines: [
+      `将删除本地图片中的全部 ${local.images} 张图片（${local.characters} 位角色，` +
+        `占用 ${formatBytes(local.bytes)}）。`,
+      "删除后抽老婆恢复使用图床的图片列表。图鉴中已解锁的记录不受影响；" +
+        "img/wife 目录中的子目录和非图片文件不会被删除。",
+      local.used
+        ? `其中 ${local.used} 张当天已被群成员抽到，删除后当天查老婆时改用图床中的同名图片；` +
+          "图床中没有时只发送文字。"
+        : "",
+    ],
+    run: async () => {
+      const result = await bridge.apiPost("local/clear", {
+        confirm: true,
+        count: local.images,
+      });
+      thumbCache.clear();
+      thumbTried.clear();
+      state.localSelected.clear();
+      if (result.failed) {
+        toast(
+          `已删除 ${result.removed} 张，另有 ${result.failed} 张删除失败，原因见 AstrBot 日志`,
+          true,
+        );
+      } else {
+        toast(`已删除全部 ${result.removed} 张本地图片，抽老婆恢复使用图床`);
+      }
+    },
+  });
+  // 发出过删除请求（不论成功与否）才需要重新获取本地图片页
+  if (requested) await afterLocalChange();
+}
+
+/** 删除一个群的全部数据 */
+async function deleteGroupDialog(group) {
+  const gid = group.gid;
+  const collectors = group.members.filter((member) => member.collected > 0).length;
+  const requested = await riskDialog({
+    title: "删除群数据",
+    label: "删除群数据",
+    lines: [
+      `将删除群 ${gid} 在本插件中的全部数据：`,
+      h(
+        "ul",
+        { class: "changes" },
+        h("li", null, `今日老婆：${group.wives.length} 人`),
+        h("li", null, `图鉴与排行统计：${group.members.length} 位成员，其中 ${collectors} 位有图鉴`),
+        h("li", null, "当天的牛老婆、换老婆、重置、交换次数，可复仇的对象，待处理的交换请求"),
+        h("li", null, "牛老婆功能的开关状态"),
+        h("li", null, "清理图鉴时留下的图鉴备份"),
+      ),
+      "本地图片、图床和插件设置不受影响。该群之后再次使用时从空数据开始，" +
+        "牛老婆功能恢复为默认的开启状态。",
+    ],
+    run: async () => {
+      const result = await bridge.apiPost("group/delete", { gid, confirm: true });
+      if (result.failed.length) {
+        toast(
+          `群 ${gid} 的数据未能全部删除：${result.failed.length} 个文件删除失败，原因见 AstrBot 日志`,
+          true,
+        );
+      } else {
+        toast(`已删除群 ${gid} 的全部数据`);
+      }
+    },
+  });
+  if (!requested) return;
+  // 这个群多半已经不在列表里了：重新获取总览，由它决定接下来看哪个群
+  state.group = null;
+  state.member = null;
+  state.cleanup = null;
+  await loadOverview();
 }
 
 function renameDialog(item) {

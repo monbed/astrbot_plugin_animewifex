@@ -705,18 +705,6 @@ class WifePlugin(Star):
             name = f"群友{uid[-4:]}" if uid else "神秘群友"
         return name
 
-    def _neutral(self, event: AstrMessageEvent, result):
-        """让回复里的文字按纯文本发送
-
-        QQ 官方机器人的适配器默认把文字当 Markdown 发，机器人没有 Markdown 权限时要失败、
-        重试之后才退回纯文本。插件的回复都是纯文本，直接声明不用 Markdown。
-        """
-        if self._platform(event) in PLATFORMS_QQ_OFFICIAL:
-            use_markdown = getattr(result, "use_markdown", None)
-            if callable(use_markdown):
-                use_markdown(False)
-        return result
-
     # ==================== 目标解析 ====================
 
     def parse_at_target(self, event: AstrMessageEvent) -> str | None:
@@ -846,10 +834,10 @@ class WifePlugin(Star):
         await self._ensure_ready()
         try:
             async for res in self.commands[cmd](event):
-                yield self._neutral(event, res)
+                yield res
         except DataUnreadable:
             # 各条指令都是先读数据、再改动和回复，读不出来时什么都还没做；原因已记进日志
-            yield self._neutral(event, event.plain_result(self._say("data_busy")))
+            yield event.plain_result(self._say("data_busy"))
 
     # ==================== 抽老婆与查询 ====================
 
@@ -1913,9 +1901,15 @@ class WifePlugin(Star):
                 "member_openid": uid,
                 "mute_expire_at": until.isoformat(),
             }
-            await api._http.request(route, json={"members": [member]})
+            result = await api._http.request(route, json={"members": [member]})
+            if result is None:
+                # qq-botpy 在请求超时时不抛异常，只返回 None；这个接口成功时返回的是 {}，
+                # 所以 None 不能当成禁言成功
+                raise RuntimeError("禁言请求超时，没有收到平台的答复")
             return seconds
         if guild_id:
+            # 频道的禁言接口成功时平台回 204、没有内容，qq-botpy 给出的就是 None，
+            # 和请求超时分不出来：这里只能把「没有报错」当作成功
             await api.mute_member(
                 guild_id=str(guild_id), user_id=uid, mute_seconds=str(int(duration))
             )
@@ -2333,6 +2327,7 @@ class WifePlugin(Star):
             ("pool", self.web_pool, "GET", "图库里的角色"),
             ("thumbs", self.web_thumbs, "POST", "老婆缩略图"),
             ("ntr", self.web_ntr, "POST", "开关牛老婆功能"),
+            ("group/delete", self.web_group_delete, "POST", "删除一个群的全部数据"),
             ("reset", self.web_reset, "POST", "重置次数"),
             ("swap/cancel", self.web_swap_cancel, "POST", "取消交换请求"),
             ("cleanup", self.web_cleanup, "POST", "清理图鉴"),
@@ -3021,6 +3016,64 @@ class WifePlugin(Star):
             f"群 {gid} 的牛老婆功能"
         )
         return json_response({"ntr_on": enabled})
+
+    def _remove_group_files(self, gid: str) -> tuple[int, list[str]]:
+        """删掉一个群的数据文件，返回 (删掉的个数, 没删掉的文件名)；同步操作，放到线程里调用
+
+        当天的老婆记录在 config 目录，图鉴档案在 profile 目录，都叫「<群号>.json」；
+        「<群号>.json.」开头的是它们的备份、损坏留档和临时文件（清理图鉴时留下的备份等），
+        一并删掉：留着的话，「无法撤销」就名不副实，群数据也没有真的删干净。
+        """
+        name = f"{gid}.json"
+        removed, failed = 0, []
+        for folder in (self.config_dir, self.profile_dir):
+            try:
+                with os.scandir(folder) as entries:
+                    paths = [
+                        entry.path
+                        for entry in entries
+                        if entry.is_file()
+                        and (entry.name == name or entry.name.startswith(name + "."))
+                    ]
+            except OSError:
+                continue
+            for path in paths:
+                try:
+                    os.remove(path)
+                    removed += 1
+                except OSError:
+                    logger.error(f"删除群数据文件 {path} 失败", exc_info=True)
+                    failed.append(os.path.basename(path))
+        return removed, failed
+
+    @web_api
+    async def web_group_delete(self):
+        """删除一个群的全部数据，不能恢复；页面在弹窗里确认之后才会请求
+
+        删的是这个群在插件里的全部记录：当天的老婆、图鉴与排行统计（连同备份）、
+        各类次数、可复仇的对象、交换请求、牛老婆功能的开关。本地图片、缩略图缓存和
+        插件设置不属于某个群，不动。这个群以后再用时从空数据开始。
+        """
+        body = await self._web_body()
+        gid = self._web_group_id(body.get("gid"))
+        if body.get("confirm") is not True:
+            raise PanelError("请先在页面上确认该操作")
+        # 拿着群锁做：群里正在处理的指令做完之后才删，不会删到一半又被写回去
+        async with self.get_group_lock(gid):
+            removed, failed = await asyncio.to_thread(self._remove_group_files, gid)
+            # 用列表而不是生成器：每个类别都要删到，不能在第一个删到的地方停下
+            if any([recs.pop(gid, None) is not None for recs in self.records.values()]):
+                self.save_records()
+            if self.swap_requests.pop(gid, None) is not None:
+                self.save_swap_requests()
+            if self.ntr_statuses.pop(gid, None) is not None:
+                self.save_ntr_statuses()
+            self._cleanup_previews.pop(gid, None)
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）删除了群 {gid} 的全部数据：删除 {removed} 个文件"
+            + (f"，{len(failed)} 个文件删除失败：{failed}" if failed else "")
+        )
+        return json_response({"deleted": not failed, "files": removed, "failed": failed})
 
     @web_api
     async def web_reset(self):

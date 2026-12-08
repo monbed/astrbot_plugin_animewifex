@@ -102,11 +102,14 @@ class QQOfficialClient:
     """qq-botpy 的 Client 的替身：只有禁言用到的两个接口
 
     群里的禁言没有封装好的方法，走 api._http.request(route, json=...)；
-    频道里的禁言是 api.mute_member(...)。can_mute=False 时两个都失败（机器人不是管理员）。
+    频道里的禁言是 api.mute_member(...)。can_mute=False 时两个都失败（机器人不是管理员）；
+    timeout=True 仿造请求超时：qq-botpy 这时不抛异常，只返回 None。
+    频道的禁言成功时平台回 204、没有内容，qq-botpy 给出的同样是 None。
     """
 
-    def __init__(self, can_mute=True):
+    def __init__(self, can_mute=True, timeout=False):
         self.can_mute = can_mute
+        self.timeout = timeout
         self.requests = []
         self.muted = []
         self.api = types.SimpleNamespace(
@@ -117,13 +120,17 @@ class QQOfficialClient:
     async def _request(self, route, json=None):
         if not self.can_mute:
             raise RuntimeError("forbidden")
+        if self.timeout:
+            return None
         self.requests.append((route, json))
         return {}
 
     async def _mute_member(self, guild_id, user_id, mute_end_timestamp=None, mute_seconds=None):
         if not self.can_mute:
             raise RuntimeError("forbidden")
-        self.muted.append((guild_id, user_id, mute_seconds))
+        if not self.timeout:
+            self.muted.append((guild_id, user_id, mute_seconds))
+        return None
 
 
 class Event:
@@ -197,9 +204,6 @@ class Event:
 
     def get_self_id(self):
         return self.self_id
-
-    def get_group_id(self):
-        return self.message_obj.group_id
 
     def plain_result(self, text):
         return Result([Plain(text)])
