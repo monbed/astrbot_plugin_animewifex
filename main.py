@@ -146,8 +146,8 @@ THUMBS_PER_REQUEST = 60
 RESET_LABELS = {"ntr": "牛老婆", "change": "换老婆"}
 # 本地图库的文件名不合要求时给页面的说明
 FILE_NAME_RULE = (
-    "这个名字不能用：角色名不能为空，不能含有 \\ / : * ? \" < > | 这些字符，"
-    "不能以点或 ! 开头，也不能太长"
+    "该名称无法使用：角色名不能为空，不能包含 \\ / : * ? \" < > |，"
+    "不能以点或 ! 开头，长度也不能过长"
 )
 
 
@@ -163,12 +163,12 @@ def web_api(handler):
             return error_response(str(exc), status_code=exc.status)
         except DataUnreadable:
             return error_response(
-                "数据暂时读不出来，这次没有处理，请稍后再试", status_code=503
+                "数据暂时无法读取，本次未处理，请稍后重试", status_code=503
             )
         except Exception:
             logger.error("WebUI 面板的请求处理失败", exc_info=True)
             return error_response(
-                "处理失败了，详细原因请看 AstrBot 日志", status_code=500
+                "处理失败，详细原因见 AstrBot 日志", status_code=500
             )
 
     return wrapper
@@ -2051,7 +2051,7 @@ class WifePlugin(Star):
         """校验页面传来的群号，不是有数据的群时抛出 PanelError"""
         gid = str(value).strip() if isinstance(value, (str, int)) else ""
         if gid not in self._known_groups():
-            raise PanelError("没有这个群的数据，刷新页面再试试", 404)
+            raise PanelError("未找到该群的数据，请刷新页面后重试", 404)
         return gid
 
     @staticmethod
@@ -2139,7 +2139,7 @@ class WifePlugin(Star):
         uid = request.query.get("uid")
         profiles = self.load_group_profiles(gid)
         if not isinstance(uid, str) or uid not in profiles:
-            raise PanelError("这位群友还没有图鉴记录", 404)
+            raise PanelError("该成员暂无图鉴记录", 404)
         return json_response(
             member_gallery(
                 profiles,
@@ -2248,7 +2248,7 @@ class WifePlugin(Star):
             total += len(block)
             if total > MAX_UPLOAD_BYTES:
                 limit = MAX_UPLOAD_BYTES // (1024 * 1024)
-                raise PanelError(f"图片太大了，单张不能超过 {limit} MB", 413)
+                raise PanelError(f"图片过大，单张不能超过 {limit} MB", 413)
             chunks.append(block)
         return b"".join(chunks)
 
@@ -2276,7 +2276,7 @@ class WifePlugin(Star):
         """
         upload = (await request.files()).get("file")
         if upload is None or not callable(getattr(upload, "read", None)):
-            raise PanelError("没有收到图片")
+            raise PanelError("未收到图片")
         # 有的浏览器会带上本机的目录，只取最后一段
         raw = str(getattr(upload, "filename", None) or "").replace("\\", "/")
         name = local_image_name(raw.rsplit("/", 1)[-1])
@@ -2286,7 +2286,7 @@ class WifePlugin(Star):
         ext = sniff_image_ext(data)
         if ext is None or not await asyncio.to_thread(is_decodable_image, data):
             raise PanelError(
-                "这个文件不是能用的图片，支持 JPG、PNG、WebP、GIF、BMP", 415
+                "该文件不是有效的图片，支持 JPG、PNG、WebP、GIF、BMP", 415
             )
         name = os.path.splitext(name)[0] + ext
 
@@ -2335,12 +2335,12 @@ class WifePlugin(Star):
         async with self._local_lock:
             existing = [f[0] for f in await asyncio.to_thread(self._scan_local_images)]
             if not isinstance(old, str) or old not in existing:
-                raise PanelError("这张图片已经不在本地图库里了，刷新页面再试试", 409)
+                raise PanelError("该图片已不在本地图片中，请刷新页面后重试", 409)
             new = os.path.splitext(new)[0] + os.path.splitext(old)[1]
             if new == old:
-                raise PanelError("新名字和原来的一样")
+                raise PanelError("新名称与原名称相同")
             if find_same_name(existing, new, ignore=old):
-                raise PanelError("本地图库里已经有同名的图片了", 409)
+                raise PanelError("本地图片中已存在同名图片", 409)
             os.rename(os.path.join(self.img_dir, old), os.path.join(self.img_dir, new))
         logger.info(
             f"WebUI 面板（{self._web_user()}）把本地图片 {old} 改名为 {new}"
@@ -2358,9 +2358,9 @@ class WifePlugin(Star):
         """删除本地图库里的图片；只删目录里确实有的，已经不在的当作删掉了"""
         names = (await self._web_body()).get("names")
         if not isinstance(names, list) or not names:
-            raise PanelError("没有选中要删除的图片")
+            raise PanelError("未选择要删除的图片")
         if len(names) > MAX_DELETE:
-            raise PanelError(f"一次最多删除 {MAX_DELETE} 张，请分几次删")
+            raise PanelError(f"一次最多删除 {MAX_DELETE} 张，请分批删除")
         removed = []
         failed = []
         async with self._local_lock:
@@ -2412,11 +2412,11 @@ class WifePlugin(Star):
         category = body.get("category")
         uid = body.get("uid")
         if category not in RESET_LABELS:
-            raise PanelError("只能重置牛老婆或换老婆的次数")
+            raise PanelError("仅支持重置牛老婆或换老婆的次数")
         async with self.get_group_lock(gid):
             grp = self.records[category].get(gid, {})
             if not isinstance(uid, str) or uid not in grp:
-                raise PanelError("这位群友今天没有用过次数，不需要重置", 409)
+                raise PanelError("该成员当天尚未使用次数，无需重置", 409)
             del grp[uid]
             self.save_records()
         logger.info(
@@ -2436,7 +2436,7 @@ class WifePlugin(Star):
         async with self.get_group_lock(gid):
             grp = self.swap_requests.get(gid, {})
             if not isinstance(uid, str) or uid not in grp:
-                raise PanelError("这条交换请求已经不在了", 409)
+                raise PanelError("该交换请求已不存在", 409)
             req = grp.pop(uid)
             if not grp:
                 self.swap_requests.pop(gid, None)
@@ -2470,7 +2470,7 @@ class WifePlugin(Star):
         # 以现在能拿到的图片列表为准；拿不到列表时无从判断，什么都不做
         pool_keys = {wife_key(img) for img in await self._load_wife_pool()} - {""}
         if not pool_keys:
-            raise PanelError("拿不到图片列表，没法判断哪些是旧记录，请稍后再试", 503)
+            raise PanelError("无法获取图片列表，无法判断哪些是旧记录，请稍后重试", 503)
 
         path = os.path.join(self.profile_dir, f"{gid}.json")
         state = "preview"

@@ -1893,7 +1893,7 @@ class WebPanelTest(WebCase):
         os.remove(os.path.join(self.data_dir, "config", "wife_list_cache.txt"))
         response = await self.call("cleanup", body={"gid": GID})
         self.assertEqual(response.status_code, 503)
-        self.assertIn("拿不到图片列表", response.data["message"])
+        self.assertIn("无法获取图片列表", response.data["message"])
 
 
 def tiny_png(color=b"\xff\x00\x00") -> bytes:

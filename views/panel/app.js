@@ -470,8 +470,8 @@ function header() {
     meta =
       `今天是 ${overview.today} · ` +
       (pool.images
-        ? `抽老婆用的是${source}：${pool.characters} 位角色、${pool.images} 张图片`
-        : "还没有拿到图片列表");
+        ? `抽老婆使用${source}：${pool.characters} 位角色、${pool.images} 张图片`
+        : "尚未获取到图片列表");
   }
   const selectTab = (id) => {
     state.tab = id;
@@ -505,14 +505,14 @@ function groupsView() {
     return h(
       "div",
       { class: "empty" },
-      state.failed ? `数据没有取到：${state.failed}。点右上角的「刷新」再试一次。` : "加载中…",
+      state.failed ? `数据获取失败：${state.failed}。请点击右上角的「刷新」重试。` : "加载中…",
     );
   }
   if (!overview.groups.length) {
     return h(
       "div",
       { class: "empty" },
-      "还没有任何群的数据。在群里发送「抽老婆」之后，那个群就会出现在这里。",
+      "暂无任何群的数据。在群内发送「抽老婆」后，该群会显示在此处。",
     );
   }
   const chips = overview.groups.map((group) =>
@@ -536,7 +536,7 @@ function groupsView() {
       h(
         "div",
         { class: "empty" },
-        state.loading ? "加载中…" : "这个群的数据没有取到，点右上角的「刷新」再试一次。",
+        state.loading ? "加载中…" : "该群的数据获取失败，请点击右上角的「刷新」重试。",
       ),
     );
   }
@@ -572,7 +572,7 @@ function groupStats(group) {
     "div",
     { class: "stats" },
     statCard(
-      "今天抽了老婆",
+      "今日抽老婆",
       group.wives.length,
       "人",
       clashes ? h("div", { class: "label" }, `撞老婆 ${clashes} 组`) : null,
@@ -583,7 +583,7 @@ function groupStats(group) {
         : null,
       progress.note ? h("div", { class: "label" }, progress.note) : null,
     ]),
-    statCard("有图鉴的群友", collectors, "人"),
+    statCard("有图鉴的成员", collectors, "人"),
     statCard(
       "牛老婆功能",
       h("span", { class: group.ntr_on ? "chip on" : "chip off" }, group.ntr_on ? "已开启" : "已关闭"),
@@ -595,7 +595,7 @@ function groupStats(group) {
           group.ntr_on ? "关闭" : "开启",
           () =>
             mutate("ntr", { gid: group.gid, enabled: !group.ntr_on }, (res) =>
-              res.ntr_on ? "已开启这个群的牛老婆功能" : "已关闭这个群的牛老婆功能",
+              res.ntr_on ? "已开启该群的牛老婆功能" : "已关闭该群的牛老婆功能",
             ),
           "small",
         ),
@@ -608,7 +608,7 @@ function groupStats(group) {
 
 function wivesSection(group) {
   if (!group.wives.length) {
-    return h("div", { class: "empty" }, "今天这个群还没有人抽老婆。");
+    return h("div", { class: "empty" }, "该群今天尚无人抽老婆。");
   }
   return h(
     "div",
@@ -622,7 +622,7 @@ function wivesSection(group) {
 function gallerySection(group) {
   const members = group.members.filter((member) => member.collected > 0);
   if (!members.length) {
-    return h("div", { class: "empty" }, "这个群还没有图鉴记录。");
+    return h("div", { class: "empty" }, "该群暂无图鉴记录。");
   }
   const selected = state.member ? state.member.uid : null;
   const rows = members.map((member) =>
@@ -645,7 +645,7 @@ function gallerySection(group) {
     h(
       "div",
       { class: "panel" },
-      secTitle("群友", "点一行查看 TA 的图鉴"),
+      secTitle("成员", "点击一行查看其图鉴"),
       h(
         "div",
         { class: "scroll" },
@@ -658,7 +658,7 @@ function gallerySection(group) {
             h(
               "tr",
               null,
-              h("th", null, "群友"),
+              h("th", null, "成员"),
               h("th", { class: "num" }, "已收集"),
               h("th", { class: "num" }, "牛到"),
               h("th", { class: "num" }, "被牛"),
@@ -729,7 +729,7 @@ function rankSection(group) {
             )
           : h("p", { class: "hint" }, "暂无数据"),
         board.total > board.items.length
-          ? h("p", { class: "hint mt" }, `共 ${board.total} 人上榜，这里列出前 ${board.items.length} 名`)
+          ? h("p", { class: "hint mt" }, `共 ${board.total} 人上榜，此处列出前 ${board.items.length} 名`)
           : null,
       );
     }),
@@ -747,7 +747,7 @@ function usageSection(group) {
           async () => {
             const ok = await confirmDialog({
               title: label,
-              lines: `把 ${row.name} 今天的${what}次数清零？TA 今天可以重新用满次数。`,
+              lines: `确认将 ${row.name} 当天的${what}次数清零？清零后其当天可重新使用全部次数。`,
               confirm: "重置",
             });
             if (ok) {
@@ -789,13 +789,13 @@ function usageSection(group) {
           async () => {
             const ok = await confirmDialog({
               title: "取消交换请求",
-              lines: `取消 ${swap.name} 向 ${swap.target_name} 发起的交换请求？今天发起的请求会把次数还给 TA。`,
-              confirm: "取消这条请求",
+              lines: `确认取消 ${swap.name} 向 ${swap.target_name} 发起的交换请求？当天发起的请求会返还次数。`,
+              confirm: "取消该请求",
               danger: true,
             });
             if (ok) {
               mutate("swap/cancel", { gid, uid: swap.uid }, (res) =>
-                res.refunded ? "已取消这条交换请求，次数已返还" : "已取消这条交换请求",
+                res.refunded ? "已取消该交换请求，次数已返还" : "已取消该交换请求",
               );
             }
           },
@@ -810,7 +810,7 @@ function usageSection(group) {
     h(
       "div",
       { class: "panel" },
-      secTitle("今天用掉的次数", "已用 / 上限"),
+      secTitle("当天已用次数", "已用 / 上限"),
       usageRows.length
         ? h(
             "div",
@@ -824,7 +824,7 @@ function usageSection(group) {
                 h(
                   "tr",
                   null,
-                  h("th", null, "群友"),
+                  h("th", null, "成员"),
                   USAGE.map(([, label]) => h("th", { class: "num" }, label)),
                   h("th", null, "操作"),
                 ),
@@ -832,7 +832,7 @@ function usageSection(group) {
               h("tbody", null, usageRows),
             ),
           )
-        : h("p", { class: "hint" }, "今天还没有人用过牛老婆、换老婆、重置或交换的次数。"),
+        : h("p", { class: "hint" }, "当天尚无人使用牛老婆、换老婆、重置或交换的次数。"),
     ),
     h(
       "div",
@@ -853,7 +853,7 @@ function usageSection(group) {
               h("tbody", null, swapRows),
             ),
           )
-        : h("p", { class: "hint" }, "现在没有待处理的交换请求。"),
+        : h("p", { class: "hint" }, "当前没有待处理的交换请求。"),
     ),
   );
 }
@@ -869,9 +869,9 @@ function cleanupSection() {
     h(
       "p",
       { class: "hint" },
-      "图床给图片改名或删图之后，图鉴里按旧名字记下的角色会一直留着。",
-      "先预览要处理哪些记录，确认后才会执行；执行前自动备份这个群的图鉴文件。",
-      "规则和群里的管理员指令「清理图鉴」相同。",
+      "图床对图片改名或删图后，图鉴中按旧名称记录的角色会一直保留。",
+      "先预览待处理的记录，确认后才会执行；执行前自动备份该群的图鉴文件。",
+      "规则与群内的管理员指令「清理图鉴」相同。",
     ),
     h(
       "div",
@@ -889,13 +889,13 @@ function cleanupSection() {
 
 function cleanupResult(result) {
   if (result.state === "empty") {
-    return h("p", { class: "notice" }, "这个群还没有图鉴记录，不需要清理。");
+    return h("p", { class: "notice" }, "该群暂无图鉴记录，无需清理。");
   }
   if (result.state === "clean") {
     return h(
       "p",
       { class: "notice" },
-      `这个群图鉴的 ${result.total} 条记录都能在图片列表里找到，没有需要清理的旧记录。`,
+      `该群图鉴的 ${result.total} 条记录均可在图片列表中找到，没有需要清理的旧记录。`,
     );
   }
   const done = result.state === "done";
@@ -916,28 +916,28 @@ function cleanupResult(result) {
       ? h(
           "p",
           { class: "notice warn" },
-          "图鉴或图片列表在预览之后变了，这次没有执行。请按下面新的预览重新核对。",
+          "图鉴或图片列表在预览后发生了变化，本次未执行。请按下方新的预览重新核对。",
         )
       : null,
     h(
       "p",
       { class: "notice" },
       done
-        ? `清理完成：处理了 ${result.stale} 条旧记录，涉及 ${result.users} 人。` +
+        ? `清理完成：已处理 ${result.stale} 条旧记录，涉及 ${result.users} 人。` +
             `清理前的图鉴已备份为数据目录下的 ${result.backup}`
-        : `图片列表共 ${result.pool_size} 位角色，这个群图鉴的 ${result.total} 条记录里` +
-            `有 ${result.stale} 条对不上，涉及 ${result.users} 人。`,
+        : `图片列表共 ${result.pool_size} 位角色，该群图鉴的 ${result.total} 条记录中` +
+            `有 ${result.stale} 条无法匹配，涉及 ${result.users} 人。`,
     ),
     !done && result.majority
       ? h(
           "p",
           { class: "notice warn" },
-          "超过一半的记录都对不上，请先确认图片列表地址和本地图片没有配错。",
+          "超过一半的记录无法匹配，请先确认图片列表地址和本地图片配置无误。",
         )
       : null,
     exact.length
       ? [
-          h("h3", null, `写法变了 ${result.renamed - result.renamed_guess} 条，改成新名字`),
+          h("h3", null, `仅写法不同 ${result.renamed - result.renamed_guess} 条，改为新名称`),
           renameList(exact),
         ]
       : null,
@@ -946,14 +946,14 @@ function cleanupResult(result) {
           h(
             "h3",
             null,
-            `作品改名 ${result.renamed_guess} 条，按角色名认出，改成新名字（请留意是不是同一个角色）`,
+            `作品改名 ${result.renamed_guess} 条，按角色名识别，改为新名称（请核对是否为同一角色）`,
           ),
           renameList(guessed),
         ]
       : null,
     result.remove.length
       ? [
-          h("h3", null, `删除 ${result.removed} 条，图片列表里已经没有`),
+          h("h3", null, `删除 ${result.removed} 条，图片列表中已不存在`),
           h(
             "ul",
             { class: "changes" },
@@ -961,7 +961,7 @@ function cleanupResult(result) {
           ),
         ]
       : null,
-    hidden > 0 ? h("p", { class: "hint" }, `另有 ${hidden} 个角色没有在这里列出。`) : null,
+    hidden > 0 ? h("p", { class: "hint" }, `另有 ${hidden} 个角色未在此处列出。`) : null,
     done
       ? null
       : button(
@@ -970,8 +970,8 @@ function cleanupResult(result) {
             const ok = await confirmDialog({
               title: "清理图鉴",
               lines: [
-                `按上面的预览处理 ${result.stale} 条旧记录。`,
-                "执行前会自动备份这个群的图鉴文件。",
+                `将按上方的预览处理 ${result.stale} 条旧记录。`,
+                "执行前会自动备份该群的图鉴文件。",
               ],
               confirm: "执行",
               danger: true,
@@ -1024,10 +1024,10 @@ function poolView() {
     body = h(
       "div",
       { class: "empty" },
-      "还没有拿到图片列表。在群里抽一次老婆之后再来看；一直没有的话，请检查插件配置里的「图片列表 URL」，或者到「本地图片」里上传。",
+      "尚未获取到图片列表。请在群内抽一次老婆后再查看；仍未获取到时，请检查插件配置中的「图片列表 URL」，或在「本地图片」页上传图片。",
     );
   } else if (!pool.items.length) {
-    body = h("div", { class: "empty" }, `没有找到和「${state.poolQuery}」有关的角色。`);
+    body = h("div", { class: "empty" }, `未找到与「${state.poolQuery}」相关的角色。`);
   } else {
     body = h(
       "div",
@@ -1041,14 +1041,14 @@ function poolView() {
     h(
       "div",
       { class: "panel" },
-      secTitle("图库浏览", "现在抽老婆会抽到的角色"),
+      secTitle("图库浏览", "当前抽老婆会抽到的角色"),
       form,
       h(
         "p",
         { class: "hint mt" },
         `共 ${pool.characters} 位角色、${pool.images} 张图片，来自 ${pool.sources} 部作品`,
         state.poolQuery ? `；找到 ${pool.matched} 位` : "",
-        "。同一角色的多张图片算一位。",
+        "。同一角色的多张图片计为一位。",
       ),
     ),
     body,
@@ -1082,9 +1082,9 @@ function joinFileName(source, chara, ext) {
 /** 作品名和角色名能不能用，不能用时返回原因；和后端的规则一致，后端还会再查一遍 */
 function nameProblem(source, chara) {
   if (!chara) return "角色名不能为空";
-  if (BAD_NAME_CHARS.test(source + chara)) return '名字里不能有 \\ / : * ? " < > | 这些字符';
-  if ((source + chara).includes("!")) return "名字里不能有半角的 !，它是作品和角色之间的分隔符";
-  if ((source || chara).startsWith(".")) return "名字不能以点开头";
+  if (BAD_NAME_CHARS.test(source + chara)) return '名称中不能包含 \\ / : * ? " < > |';
+  if ((source + chara).includes("!")) return "名称中不能包含半角的 !，该字符用作作品与角色之间的分隔符";
+  if ((source || chara).startsWith(".")) return "名称不能以点开头";
   return "";
 }
 
@@ -1093,7 +1093,7 @@ function nameFields(model, onInput) {
     type: "text",
     class: "source-input",
     value: model.source,
-    placeholder: "作品（可以不填）",
+    placeholder: "作品（可留空）",
     maxlength: 80,
     "aria-label": "作品",
   });
@@ -1144,12 +1144,12 @@ function localView() {
         if (files.length) uploadDialog(files);
       },
     },
-    h("b", null, "把图片拖到这里，或者"),
+    h("b", null, "将图片拖到此处，或"),
     button("选择图片", () => picker.click(), "primary"),
     h(
       "span",
       { class: "hint" },
-      `支持 JPG、PNG、WebP、GIF、BMP，单张不超过 ${formatBytes(local.max_upload_bytes)}；上传前可以填作品和角色名`,
+      `支持 JPG、PNG、WebP、GIF、BMP，单张不超过 ${formatBytes(local.max_upload_bytes)}；上传前可填写作品和角色名`,
     ),
     picker,
   );
@@ -1179,9 +1179,9 @@ function localView() {
 
   let body;
   if (!local.images) {
-    body = h("div", { class: "empty" }, "本地图片还是空的，上传几张试试吧。");
+    body = h("div", { class: "empty" }, "暂无本地图片。");
   } else if (!local.items.length) {
-    body = h("div", { class: "empty" }, `没有找到和「${state.localQuery}」有关的图片。`);
+    body = h("div", { class: "empty" }, `未找到与「${state.localQuery}」相关的图片。`);
   } else {
     body = h("div", { class: "grid" }, local.items.map(localCard));
   }
@@ -1196,11 +1196,11 @@ function localView() {
         "p",
         { class: local.images ? "notice" : "notice warn" },
         local.images
-          ? `抽老婆现在只用这里的 ${local.images} 张图片` +
-              (local.remote_images ? `，图床列表里的 ${local.remote_images} 张不参与。` : "。") +
-              "把这里的图片全部删掉，就会改回使用图床。"
-          : "这里一张图片都没有，抽老婆用的是图床的图片列表。" +
-            "注意：只要这里有了图片，抽老婆就只用这里的图片，不再使用图床。",
+          ? `抽老婆当前仅使用此处的 ${local.images} 张图片` +
+              (local.remote_images ? `，图床列表中的 ${local.remote_images} 张不参与。` : "。") +
+              "将此处的图片全部删除后，会恢复使用图床。"
+          : "此处暂无图片，抽老婆使用图床的图片列表。" +
+            "注意：此处存在图片后，抽老婆将仅使用本地图片，不再使用图床。",
       ),
       zone,
     ),
@@ -1214,7 +1214,7 @@ function localView() {
             { class: "hint mt" },
             `共 ${local.images} 张图片、${local.characters} 位角色，占用 ${formatBytes(local.bytes)}`,
             state.localQuery ? `；找到 ${local.matched} 张` : "",
-            "。点图片左上角的圆圈可以多选。",
+            "。点击图片左上角的圆圈可多选。",
           ),
         )
       : null,
@@ -1298,10 +1298,10 @@ async function deleteLocal(items) {
   const ok = await confirmDialog({
     title: names.length === 1 ? "删除图片" : `删除 ${names.length} 张图片`,
     lines: [
-      names.length === 1 ? `删除「${names[0]}」？` : `删除选中的 ${names.length} 张图片？`,
-      "文件会从数据目录里删掉，不能恢复。图鉴里已经解锁的记录不受影响。",
-      used ? `其中 ${used} 张今天被群友抽到了，删除后今天查老婆时发不出这张图。` : "",
-      all ? "这是本地的全部图片，删完之后抽老婆会改回使用图床的图片列表。" : "",
+      names.length === 1 ? `确认删除「${names[0]}」？` : `确认删除选中的 ${names.length} 张图片？`,
+      "文件会从数据目录中删除，无法恢复。图鉴中已解锁的记录不受影响。",
+      used ? `其中 ${used} 张当天已被群成员抽到，删除后当天查老婆时无法发送对应图片。` : "",
+      all ? "这是全部的本地图片，删除后抽老婆会恢复使用图床的图片列表。" : "",
     ].filter(Boolean),
     confirm: "删除",
     danger: true,
@@ -1312,12 +1312,12 @@ async function deleteLocal(items) {
     const result = await bridge.apiPost("local/delete", { names });
     forgetThumbs(names);
     if (result.failed.length) {
-      toast(`删除了 ${result.removed} 张，有 ${result.failed.length} 张没删掉，原因见 AstrBot 日志`, true);
+      toast(`已删除 ${result.removed} 张，另有 ${result.failed.length} 张删除失败，原因见 AstrBot 日志`, true);
     } else {
       toast(
         result.left
           ? `已删除 ${result.removed} 张图片`
-          : `已删除 ${result.removed} 张图片，本地图片已清空，抽老婆改回使用图床`,
+          : `已删除 ${result.removed} 张图片，本地图片已清空，抽老婆恢复使用图床`,
       );
     }
   } catch (error) {
@@ -1364,12 +1364,12 @@ function renameDialog(item) {
         }
       }
       return [
-        h("h2", null, "给图片改名"),
-        h("p", { class: "hint" }, `现在的文件名：${item.img}`),
+        h("h2", null, "修改图片名称"),
+        h("p", { class: "hint" }, `当前文件名：${item.img}`),
         h("label", { class: "field" }, h("span", null, "作品"), fields.source),
         h("label", { class: "field" }, h("span", null, "角色名"), fields.chara),
         item.used
-          ? h("p", { class: "notice warn" }, "这张图片今天被群友抽到了，改名后今天查老婆时发不出这张图。")
+          ? h("p", { class: "notice warn" }, "该图片当天已被群成员抽到，改名后当天查老婆时无法发送该图片。")
           : null,
         error,
         h("div", { class: "actions" }, button("取消", () => close()), save),
@@ -1380,7 +1380,7 @@ function renameDialog(item) {
     if (!result) return;
     toast(
       result.key_changed
-        ? "已改名。图鉴里按旧名字记下的记录，可以到群数据的「清理图鉴」里处理"
+        ? "已改名。图鉴中按旧名称记录的条目，可在群数据的「清理图鉴」中处理"
         : "已改名",
     );
     await afterLocalChange();
@@ -1405,7 +1405,7 @@ function uploadDialog(files) {
     };
     if (file.type && !file.type.startsWith("image/")) {
       row.status = "skip";
-      row.message = "这不是图片，不会上传";
+      row.message = "不是图片，不会上传";
     } else if (file.size > maxBytes) {
       row.status = "skip";
       row.message = `超过 ${formatBytes(maxBytes)}，不会上传`;
@@ -1422,7 +1422,7 @@ function uploadDialog(files) {
 
       function syncFooter() {
         const ready = rows.filter((row) => row.status === "ready").length;
-        start.textContent = running ? "正在上传…" : ready ? `上传 ${ready} 张` : "没有要上传的了";
+        start.textContent = running ? "正在上传…" : ready ? `上传 ${ready} 张` : "没有待上传的图片";
         start.disabled = running || !ready;
         done.disabled = running;
         done.textContent = changed ? "完成" : "关闭";
@@ -1460,7 +1460,7 @@ function uploadDialog(files) {
             forgetThumbs([result.name]);
             setRow(row, "done", result.replaced ? `已替换 ${result.name}` : `已添加 ${result.name}`);
           } else {
-            setRow(row, "exists", `已经有同名的图片 ${result.name}`);
+            setRow(row, "exists", `已存在同名图片 ${result.name}`);
           }
         } catch (error) {
           setRow(row, "error", errorText(error));
@@ -1481,7 +1481,7 @@ function uploadDialog(files) {
       const list = rows.map((row) => {
         row.text = h("span", null, row.message || "等待上传");
         row.replace = button(
-          "替换原来的",
+          "替换原图",
           async () => {
             if (running) return;
             running = true;
@@ -1517,7 +1517,7 @@ function uploadDialog(files) {
       const shared = h("input", {
         type: "text",
         class: "grow",
-        placeholder: "给下面每一张填同一个作品名",
+        placeholder: "为下方所有图片填写同一个作品名",
         maxlength: 80,
         "aria-label": "统一的作品名",
       });
@@ -1537,10 +1537,10 @@ function uploadDialog(files) {
         h(
           "p",
           { class: "hint" },
-          "文件名会存成「作品!角色」的样子，抽到时显示为「来自《作品》的角色」。作品可以不填。",
+          "文件名将保存为「作品!角色」的格式，抽到时显示为「来自《作品》的角色」。作品可留空。",
         ),
         rows.length > 1
-          ? h("div", { class: "row mt" }, shared, button("填到每一张", applyShared, "small"))
+          ? h("div", { class: "row mt" }, shared, button("应用到全部", applyShared, "small"))
           : null,
         h("div", { class: "uploads" }, list),
         h("div", { class: "actions" }, done, start),
@@ -1554,7 +1554,7 @@ function uploadDialog(files) {
     if (!changed) return;
     toast(
       switched
-        ? `已添加 ${changed} 张图片，从现在起抽老婆只用本地图片`
+        ? `已添加 ${changed} 张图片，此后抽老婆仅使用本地图片`
         : `已添加 ${changed} 张图片`,
     );
     await afterLocalChange();
@@ -1566,7 +1566,7 @@ function uploadDialog(files) {
 async function start() {
   if (!bridge) {
     app.replaceChildren(
-      h("p", { class: "hint" }, "这个页面要从 AstrBot WebUI 的插件详情页里打开。"),
+      h("p", { class: "hint" }, "该页面需从 AstrBot WebUI 的插件详情页打开。"),
     );
     return;
   }
