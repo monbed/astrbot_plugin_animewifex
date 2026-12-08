@@ -123,6 +123,24 @@ def save_text(path: str, text: str) -> None:
         raise
 
 
+def save_bytes(path: str, data: bytes) -> None:
+    """原子方式保存二进制文件：先写临时文件再替换；写不进去时抛出 OSError
+
+    替换是一步完成的：目标位置原来有文件时，要么还是原来那个，要么是完整的新文件。
+    """
+    tmp_path = f"{path}.tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def backup_file(path: str, tz: ZoneInfo) -> str:
     """把文件复制一份留作备份，返回备份文件的路径；复制不了时抛出 OSError
 

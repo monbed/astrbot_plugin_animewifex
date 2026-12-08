@@ -143,9 +143,91 @@ class Config(dict):
 class Context:
     def __init__(self, timezone="Asia/Shanghai"):
         self._config = {"timezone": timezone}
+        # 插件注册的 WebUI 接口 {路由: (处理函数, 方法)}
+        self.web_apis = {}
 
     def get_config(self, umo=None):
         return self._config
+
+    def register_web_api(self, route, view_handler, methods, desc):
+        self.web_apis[route] = (view_handler, methods)
+
+
+class OldContext:
+    """没有插件页面功能的旧版 AstrBot 的上下文"""
+
+    def __init__(self, timezone="Asia/Shanghai"):
+        self._config = {"timezone": timezone}
+
+    def get_config(self, umo=None):
+        return self._config
+
+
+class WebResponse:
+    """astrbot.api.web.json_response / error_response 的返回值"""
+
+    def __init__(self, data, status_code):
+        self.data = data
+        self.status_code = status_code
+
+
+def json_response(data=None, *, status_code=200, headers=None):
+    return WebResponse({} if data is None else data, status_code)
+
+
+def error_response(message, *, status_code=400, data=None, headers=None):
+    return WebResponse({"status": "error", "message": message, "data": data}, status_code)
+
+
+class WebQuery(dict):
+    """request.query：值都是字符串，get 可以带类型转换"""
+
+    def get(self, key, default=None, type=None):
+        if key not in self:
+            return default
+        value = str(self[key])
+        if type is None:
+            return value
+        try:
+            return type(value)
+        except (TypeError, ValueError):
+            return default
+
+
+class WebUpload:
+    """上传的文件（astrbot.api.web.PluginUploadFile 的替身）"""
+
+    def __init__(self, filename, data: bytes):
+        self.filename = filename
+        self.content_type = "application/octet-stream"
+        self._data = data
+        self._pos = 0
+
+    async def seek(self, offset):
+        self._pos = offset
+
+    async def read(self, size=-1):
+        end = len(self._data) if size < 0 else self._pos + size
+        chunk = self._data[self._pos : end]
+        self._pos += len(chunk)
+        return chunk
+
+
+class WebRequest:
+    """astrbot.api.web.request 的替身：测试先填 query / body / upload，再调用接口"""
+
+    def __init__(self):
+        self.username = "tester"
+        self.query = WebQuery()
+        self.body = {}
+        # 上传接口收到的文件；None 表示请求里没有带文件
+        self.upload = None
+
+    async def json(self, default=None):
+        return default if self.body is None else self.body
+
+    async def files(self):
+        return WebQuery() if self.upload is None else {"file": self.upload}
 
 
 class Star:
@@ -222,6 +304,12 @@ def install():
     event = module("astrbot.api.event", filter=event_filter, AstrMessageEvent=Event)
     event.__path__ = []
     module("astrbot.api.message_components", At=At, Plain=Plain, Image=Image)
+    module(
+        "astrbot.api.web",
+        json_response=json_response,
+        error_response=error_response,
+        request=WebRequest(),
+    )
     if importlib.util.find_spec("aiohttp") is None:
         module(
             "aiohttp",

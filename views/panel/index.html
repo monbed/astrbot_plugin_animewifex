@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>老婆面板</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <!-- 背景装饰：爱心和星星，不挡操作 -->
+    <div class="deco" aria-hidden="true">
+      <i class="heart d1"></i><i class="d2"></i><i class="d3"></i><i class="d4"></i>
+      <i class="heart d5"></i><i class="d6"></i><i class="d7"></i>
+    </div>
+    <div id="app"><p class="hint">加载中…</p></div>
+    <div id="modal"></div>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <!-- 用外部 module 脚本：AstrBot 注入的 bridge SDK 会先于它执行 -->
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

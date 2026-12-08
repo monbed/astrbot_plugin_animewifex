@@ -6,13 +6,16 @@
 import ast
 import asyncio
 import glob
+import importlib.util
 import json
 import os
 import random
 import re
 import shutil
+import struct
 import tempfile
 import unittest
+import zlib
 from datetime import datetime
 from unittest import mock
 from urllib.parse import unquote
@@ -25,6 +28,7 @@ storage = __import__(f"{_stubs.PACKAGE}.storage", fromlist=["storage"])
 texts = __import__(f"{_stubs.PACKAGE}.texts", fromlist=["texts"])
 views = __import__(f"{_stubs.PACKAGE}.views", fromlist=["views"])
 render = __import__(f"{_stubs.PACKAGE}.render", fromlist=["render"])
+panel = __import__(f"{_stubs.PACKAGE}.panel", fromlist=["panel"])
 
 TODAY = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 GID = "555"
@@ -1561,6 +1565,615 @@ class ImageModeTest(PluginCase):
             event.send_error = RuntimeError("retcode=1200")
             replies = [r.text async for r in self.plugin.on_all_messages(event)]
             self.assertEqual(replies, expected, command)
+
+
+# ==================== WebUI 面板 ====================
+
+
+class WebCase(PluginCase):
+    """直接调用插件注册的 WebUI 接口"""
+
+    async def call(self, endpoint, query=None, body=None, upload=None):
+        handler, _ = self.plugin.context.web_apis[f"/{_stubs.PACKAGE}/{endpoint}"]
+        main.request.query = _stubs.WebQuery(query or {})
+        main.request.body = body
+        main.request.upload = upload
+        return await handler()
+
+    async def ok(self, endpoint, query=None, body=None, upload=None):
+        response = await self.call(endpoint, query, body, upload)
+        self.assertEqual(response.status_code, 200, response.data)
+        # 页面的 bridge 会把带 status 或 data 的响应当作信封拆开，业务数据里不能有这两个键
+        self.assertNotIn("status", response.data)
+        self.assertNotIn("data", response.data)
+        json.dumps(response.data)
+        return response.data
+
+
+class WebPanelTest(WebCase):
+    """页面本身（views/panel）要在 AstrBot 的 WebUI 里实测，这里只测它调用的后端接口"""
+
+    def seed(self):
+        # 1001 和 1002 抽到的是同一个角色的两张图，算撞老婆
+        self.write_wives({"1001": POOL[0], "1002": POOL[1], "1003": POOL[2]})
+        self.write_profiles(
+            {
+                "1001": {
+                    "nick": "甲",
+                    "wives": {
+                        "原神!胡桃": f"{TODAY}T08:00:00",
+                        "崩坏3!爱莉希雅": f"{TODAY}T09:00:00",
+                        "已删除!路人": f"{TODAY}T10:00:00",
+                    },
+                    "stats": {"ntr_ok": 2},
+                },
+                "1002": {"nick": "乙", "wives": {"原神!甘雨": TODAY}, "stats": {}},
+            }
+        )
+
+    def backups(self):
+        return sorted(glob.glob(self.profile_path() + ".*.bak"))
+
+    async def test_routes_match_the_page(self):
+        """每个接口都以插件名开头；页面里调用的接口和注册的一一对应"""
+        prefix = f"/{_stubs.PACKAGE}/"
+        routes = self.plugin.context.web_apis
+        self.assertTrue(routes)
+        for route in routes:
+            self.assertTrue(route.startswith(prefix), route)
+        script = read_source(os.path.join("views", "panel", "app.js"))
+        used = set(re.findall(r'(?:apiGet|apiPost|mutate|upload)\(\s*"([\w/]+)"', script))
+        self.assertEqual(used, {route[len(prefix) :] for route in routes})
+        for route, (_, methods) in routes.items():
+            calls = "apiGet" if methods == ["GET"] else "(?:apiPost|mutate|upload)"
+            self.assertRegex(
+                script, rf'{calls}\(\s*"{route[len(prefix) :]}"', f"{route} 的方法对不上"
+            )
+
+    def test_page_files(self):
+        page = read_source(os.path.join("views", "panel", "index.html"))
+        for asset in re.findall(r'(?:src|href)="\./([^"]+)"', page):
+            self.assertTrue(
+                os.path.isfile(os.path.join(_stubs.ROOT, "views", "panel", asset)), asset
+            )
+        self.assertIn('type="module"', page)
+        locale = json.loads(read_source(os.path.join(".astrbot-plugin", "i18n", "zh-CN.json")))
+        self.assertTrue(locale["views"]["panel"]["title"])
+
+    async def test_old_astrbot_without_plugin_pages(self):
+        """没有插件页面功能的旧版里不注册接口，插件照常加载，指令照常可用"""
+        config = _stubs.Config({"render_mode": "text"})
+        plugin = main.WifePlugin(_stubs.OldContext(), config)
+        self.addAsyncCleanup(plugin.terminate)
+        event = _stubs.Event("查老婆", uid="1001", nick="群友1001", gid=GID)
+        replies = [r.text async for r in plugin.on_all_messages(event)]
+        self.assertIn("胡桃", replies[0])
+
+        with mock.patch.object(main, "json_response", None):
+            context = _stubs.Context()
+            plugin = main.WifePlugin(context, config)
+            self.addAsyncCleanup(plugin.terminate)
+        self.assertEqual(context.web_apis, {})
+
+    async def test_overview(self):
+        data = await self.ok("overview")
+        self.assertEqual(data["today"], TODAY)
+        self.assertEqual(
+            data["groups"],
+            [{"gid": GID, "wives_today": 3, "members": 2, "collected": 4, "ntr_on": True}],
+        )
+        self.assertEqual(data["pool"], {"images": 10, "characters": 9, "local": False})
+
+    async def test_group(self):
+        await self.say("牛老婆", uid="1003", at=("1001",), roll=0.99)
+        await self.say("交换老婆", uid="1001", at=("1003",))
+        data = await self.ok("group", {"gid": GID})
+        self.assertEqual(
+            [(w["uid"], w["name"], w["source"], w["clash"]) for w in data["wives"]],
+            [
+                ("1001", "胡桃", "原神", True),
+                ("1002", "胡桃", "原神", True),
+                ("1003", "甘雨", "原神", False),
+            ],
+        )
+        self.assertEqual(data["wives"][0]["img"], POOL[0])
+        self.assertEqual(data["wives"][0]["owner"], "群友1001")
+        # 图鉴 4 位角色里只有 2 位还在图片池里
+        self.assertEqual(data["progress"], {"count": 2, "total": 9, "gone": 2})
+        self.assertEqual(
+            [(m["uid"], m["name"], m["collected"], m["ntr_ok"]) for m in data["members"]],
+            [("1001", "甲", 3, 2), ("1002", "乙", 1, 0)],
+        )
+        boards = {board["id"]: board for board in data["boards"]}
+        self.assertEqual(boards["gallery"]["title"], "图鉴榜")
+        self.assertEqual(
+            [(e["rank"], e["uid"], e["value"]) for e in boards["gallery"]["items"]],
+            [(1, "1001", 3), (2, "1002", 1)],
+        )
+        self.assertEqual(boards["ntr_lost"]["items"], [])
+        self.assertEqual(data["limits"], {"ntr": 3, "change": 3, "reset": 3, "swap": 2})
+        usage = {row["uid"]: row for row in data["usage"]}
+        self.assertEqual(usage["1003"]["ntr"], 1)
+        self.assertEqual(usage["1001"]["swap"], 1)
+        self.assertEqual(
+            data["swaps"],
+            [{"uid": "1001", "name": "甲", "target": "1003", "target_name": "群友1003"}],
+        )
+
+    async def test_group_id_is_checked(self):
+        """页面传来的群号只有是有数据的群才会被用到，不会被拿去拼别的路径"""
+        outside = os.path.join(self.data_dir, "secret.json")
+        with open(outside, "w", encoding="utf-8") as f:
+            json.dump({"1001": {"img": POOL[0], "date": TODAY, "owner": "x"}}, f)
+        for gid in ("", "999", "../secret", "..\\secret", "records", f"{GID}.json", None):
+            query = {} if gid is None else {"gid": gid}
+            response = await self.call("group", query)
+            self.assertEqual(response.status_code, 404, gid)
+            self.assertEqual(response.data["status"], "error")
+            response = await self.call("cleanup", body={"gid": gid})
+            self.assertEqual(response.status_code, 404, gid)
+        self.assertEqual(os.listdir(os.path.join(self.data_dir, "profile")), [f"{GID}.json"])
+
+    async def test_unreadable_file(self):
+        error = storage.DataUnreadable("x")
+        with mock.patch.object(self.plugin, "load_group_config", side_effect=error):
+            response = await self.call("group", {"gid": GID})
+            self.assertEqual(response.status_code, 503)
+            # 总览里其余的内容照常给出
+            data = await self.ok("overview")
+            self.assertEqual(data["groups"][0]["wives_today"], 0)
+        with mock.patch.object(self.plugin, "load_group_config", side_effect=ValueError):
+            response = await self.call("group", {"gid": GID})
+            self.assertEqual(response.status_code, 500)
+            self.assertNotIn("ValueError", response.data["message"])
+
+    async def test_gallery(self):
+        data = await self.ok("gallery", {"gid": GID, "uid": "1001", "size": "2"})
+        self.assertEqual((data["name"], data["page"], data["pages"]), ("甲", 1, 2))
+        self.assertEqual(data["progress"], {"count": 1, "total": 9, "gone": 2})
+        self.assertEqual(data["stats"], {"ntr_ok": 2, "ntr_lost": 0, "revenge_ok": 0})
+        self.assertEqual(
+            [(i["name"], i["date"], i["gone"], i["img"]) for i in data["items"]],
+            [("路人", TODAY, True, None), ("爱莉希雅", TODAY, True, None)],
+        )
+        data = await self.ok("gallery", {"gid": GID, "uid": "1001", "size": "2", "page": "9"})
+        self.assertEqual(data["page"], 2)
+        self.assertEqual(
+            [(i["name"], i["gone"], i["img"]) for i in data["items"]],
+            [("胡桃", False, POOL[0])],
+        )
+        response = await self.call("gallery", {"gid": GID, "uid": "4040"})
+        self.assertEqual(response.status_code, 404)
+
+    async def test_pool(self):
+        data = await self.ok("pool")
+        self.assertEqual(
+            (data["images"], data["characters"], data["sources"], data["matched"]),
+            (10, 9, 5, 9),
+        )
+        hutao = next(item for item in data["items"] if item["name"] == "胡桃")
+        self.assertEqual((hutao["count"], hutao["img"]), (2, POOL[0]))
+        # 没有作品名的排在最后
+        self.assertEqual(data["items"][-1]["name"], "独立角色")
+        data = await self.ok("pool", {"q": " 樱 ", "size": "2", "page": "2"})
+        self.assertEqual((data["matched"], data["page"], data["pages"]), (3, 2, 2))
+        self.assertEqual(len(data["items"]), 1)
+        data = await self.ok("pool", {"q": "ＦＡＴＥ", "size": "999", "page": "abc"})
+        self.assertEqual([item["source"] for item in data["items"]], ["Fate", "Fate"])
+        data = await self.ok("pool", {"q": "没有这个角色"})
+        self.assertEqual((data["matched"], data["items"]), (0, []))
+
+    async def test_thumbs_only_for_pool_images(self):
+        load = mock.AsyncMock(return_value={POOL[0]: "data:image/jpeg;base64,AAAA"})
+        with mock.patch.object(self.plugin.thumbs, "load", load):
+            imgs = [POOL[0], POOL[0], "../../secret.jpg", "不在列表里.jpg", 5, None, ["x"]]
+            data = await self.ok("thumbs", body={"imgs": imgs})
+        self.assertEqual(data, {"thumbs": {POOL[0]: "data:image/jpeg;base64,AAAA"}})
+        (sources,) = load.call_args.args
+        self.assertEqual(list(sources), [POOL[0]])
+        local_path, url = sources[POOL[0]]
+        self.assertIsNone(local_path)
+        self.assertTrue(url.startswith("http://127.0.0.1:9/img1/"))
+        for body in (None, {"imgs": "x"}, ["x"]):
+            response = await self.call("thumbs", body=body)
+            self.assertEqual(response.status_code, 400)
+
+    async def test_ntr_switch(self):
+        data = await self.ok("ntr", body={"gid": GID, "enabled": False})
+        self.assertEqual(data, {"ntr_on": False})
+        replies, _ = await self.say("牛老婆", uid="1003", at=("1001",))
+        self.assertEqual(replies, [texts.HINT_DEFAULTS["ntr_off"]])
+        self.assertFalse((await self.ok("group", {"gid": GID}))["ntr_on"])
+        with open(os.path.join(self.data_dir, "config", "ntr_status.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {GID: False})
+        await self.ok("ntr", body={"gid": GID, "enabled": True})
+        replies, _ = await self.say("牛老婆", uid="1003", at=("1001",), roll=0.99)
+        self.assertNotEqual(replies, [texts.HINT_DEFAULTS["ntr_off"]])
+        for enabled in (None, "false", 0):
+            response = await self.call("ntr", body={"gid": GID, "enabled": enabled})
+            self.assertEqual(response.status_code, 400)
+
+    async def test_reset(self):
+        for _ in range(3):
+            await self.say("牛老婆", uid="1003", at=("1001",), roll=0.99)
+        replies, _ = await self.say("牛老婆", uid="1003", at=("1001",), roll=0.99)
+        self.assertIn("已经牛了3次", replies[0])
+
+        body = {"gid": GID, "uid": "1003", "category": "ntr"}
+        self.assertEqual(await self.ok("reset", body=body), {"reset": True})
+        self.assertEqual((await self.ok("group", {"gid": GID}))["usage"], [])
+        replies, _ = await self.say("牛老婆", uid="1003", at=("1001",), roll=0.99)
+        self.assertIn("还可以再试2次", replies[0])
+        with open(os.path.join(self.data_dir, "config", "records.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["ntr"][GID]["1003"]["count"], 1)
+
+        # 没有次数可重置、类别不对时都不改动
+        for bad, status in (
+            ({**body, "uid": "1002"}, 409),
+            ({**body, "uid": None}, 409),
+            ({**body, "category": "reset"}, 400),
+            ({**body, "category": "revenge"}, 400),
+        ):
+            response = await self.call("reset", body=bad)
+            self.assertEqual(response.status_code, status, bad)
+        self.assertEqual(self.plugin.records["ntr"][GID]["1003"]["count"], 1)
+
+    async def test_swap_cancel(self):
+        await self.say("交换老婆", uid="1001", at=("1003",))
+        self.assertEqual(self.plugin.records["swap"][GID]["1001"]["count"], 1)
+        data = await self.ok("swap/cancel", body={"gid": GID, "uid": "1001"})
+        self.assertEqual(data, {"cancelled": True, "refunded": True})
+        self.assertEqual(self.plugin.records["swap"][GID]["1001"]["count"], 0)
+        self.assertEqual(self.plugin.swap_requests, {})
+        with open(
+            os.path.join(self.data_dir, "config", "swap_requests.json"), encoding="utf-8"
+        ) as f:
+            self.assertEqual(json.load(f), {})
+        replies, _ = await self.say("同意交换", uid="1003", at=("1001",))
+        self.assertIn("查看交换请求", replies[0])
+        response = await self.call("swap/cancel", body={"gid": GID, "uid": "1001"})
+        self.assertEqual(response.status_code, 409)
+
+    async def test_cleanup_preview_then_confirm(self):
+        before = read_bytes(self.profile_path())
+        preview = await self.ok("cleanup", body={"gid": GID})
+        self.assertEqual(preview["state"], "preview")
+        self.assertEqual(
+            (preview["total"], preview["stale"], preview["users"], preview["pool_size"]),
+            (4, 2, 1, 9),
+        )
+        self.assertEqual(
+            preview["rename"],
+            [{"from": "《崩坏3》爱莉希雅", "to": "《崩坏系列》爱莉希雅", "guessed": True}],
+        )
+        self.assertEqual(preview["remove"], ["《已删除》路人"])
+        self.assertFalse(preview["majority"])
+        self.assertEqual(read_bytes(self.profile_path()), before, "预览不能改动图鉴")
+        self.assertEqual(self.backups(), [])
+
+        # 带着别的方案的指纹来确认：不执行，交回新的预览
+        changed = await self.ok("cleanup", body={"gid": GID, "token": "0" * 64})
+        self.assertEqual(changed["state"], "changed")
+        self.assertEqual(changed["token"], preview["token"])
+        self.assertEqual(read_bytes(self.profile_path()), before)
+        self.assertEqual(self.backups(), [])
+
+        done = await self.ok("cleanup", body={"gid": GID, "token": preview["token"]})
+        self.assertEqual(done["state"], "done")
+        (backup,) = self.backups()
+        self.assertEqual(done["backup"], f"profile/{os.path.basename(backup)}")
+        self.assertEqual(read_bytes(backup), before, "备份是清理前的原样")
+        after = self.read_profiles()
+        self.assertEqual(
+            after["1001"]["wives"],
+            {"原神!胡桃": f"{TODAY}T08:00:00", "崩坏系列!爱莉希雅": f"{TODAY}T09:00:00"},
+        )
+        self.assertEqual(after["1002"]["wives"], {"原神!甘雨": TODAY})
+
+        again = await self.ok("cleanup", body={"gid": GID, "token": preview["token"]})
+        self.assertEqual(again["state"], "clean")
+        self.assertEqual(len(self.backups()), 1)
+        self.assertEqual(
+            (await self.ok("group", {"gid": GID}))["progress"],
+            {"count": 3, "total": 9, "gone": 0},
+        )
+
+    async def test_cleanup_confirm_after_list_change(self):
+        """预览之后图片列表变了：方案不同，不执行"""
+        preview = await self.ok("cleanup", body={"gid": GID})
+        before = read_bytes(self.profile_path())
+        self.write_pool([img for img in POOL if "甘雨" not in img])
+        result = await self.ok("cleanup", body={"gid": GID, "token": preview["token"]})
+        self.assertEqual(result["state"], "changed")
+        self.assertEqual(result["remove"], ["《原神》甘雨", "《已删除》路人"])
+        self.assertEqual(read_bytes(self.profile_path()), before)
+        self.assertEqual(self.backups(), [])
+
+    async def test_cleanup_refuses_without_pool(self):
+        os.remove(os.path.join(self.data_dir, "config", "wife_list_cache.txt"))
+        response = await self.call("cleanup", body={"gid": GID})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("拿不到图片列表", response.data["message"])
+
+
+def tiny_png(color=b"\xff\x00\x00") -> bytes:
+    """一张 1×1 的 PNG，内容完整，能被正常解码"""
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(b"\x00" + color))
+        + chunk(b"IEND", b"")
+    )
+
+
+class LocalNameTest(unittest.TestCase):
+    def test_names(self):
+        ok = panel.local_image_name
+        self.assertEqual(ok("原神!胡桃.jpg"), "原神!胡桃.jpg")
+        self.assertEqual(ok("  独立角色.PNG "), "独立角色.png")
+        self.assertEqual(ok("Re.Zero!雷姆.webp"), "Re.Zero!雷姆.webp")
+        # macOS 传来的文件名是拆开的写法，存成合起来的
+        self.assertEqual(ok("Poke\u0301mon!Lillie.jpg"), "Pok\u00e9mon!Lillie.jpg")
+        for bad in (
+            None,
+            5,
+            "",
+            ".jpg",
+            "胡桃",
+            "胡桃.txt",
+            "胡桃.jpg.exe",
+            "../胡桃.jpg",
+            "a/胡桃.jpg",
+            "a\\胡桃.jpg",
+            "C:胡桃.jpg",
+            "胡桃?.jpg",
+            "胡<桃>.jpg",
+            "胡\n桃.jpg",
+            "胡\x00桃.jpg",
+            ".hidden.jpg",
+            "!胡桃.jpg",
+            "原神!.jpg",
+            "胡桃..jpg",
+            "NUL.jpg",
+            "con.png",
+            "LPT1.backup.jpg",
+            "长" * 80 + ".jpg",
+        ):
+            self.assertIsNone(ok(bad), repr(bad))
+        # 通过校验的名字，抽老婆时也认它是图片
+        for good in ("原神!胡桃.jpg", "Re.Zero!雷姆.webp", "a" * 196 + ".jpg"):
+            self.assertTrue(storage.is_image_name(ok(good)), good)
+
+    def test_sniff(self):
+        sniff = panel.sniff_image_ext
+        self.assertEqual(sniff(tiny_png()), ".png")
+        self.assertEqual(sniff(b"\xff\xd8\xff\xe0rest"), ".jpg")
+        self.assertEqual(sniff(b"GIF89a...."), ".gif")
+        self.assertEqual(sniff(b"RIFF\x00\x00\x00\x00WEBPVP8 "), ".webp")
+        self.assertEqual(sniff(b"BM\x00\x00"), ".bmp")
+        for data in (b"", b"<html>", b"<svg xmlns=", b"RIFF\x00\x00\x00\x00WAVE", b"MZ\x90"):
+            self.assertIsNone(sniff(data), data)
+
+    def test_same_name(self):
+        names = ["原神!胡桃.jpg", "Fate!Rin.png"]
+        self.assertEqual(panel.find_same_name(names, "fate!rin.PNG"), "Fate!Rin.png")
+        self.assertIsNone(panel.find_same_name(names, "fate!rin.png", ignore="Fate!Rin.png"))
+        self.assertIsNone(panel.find_same_name(names, "原神!甘雨.jpg"))
+
+
+class LocalGalleryTest(WebCase):
+    """WebUI 面板管理本地图片（数据目录的 img/wife）"""
+
+    def seed(self):
+        self.write_wives({"1001": POOL[0]})
+
+    @property
+    def img_dir(self):
+        return os.path.join(self.data_dir, "img", "wife")
+
+    def files(self):
+        return sorted(os.listdir(self.img_dir))
+
+    def put(self, name, data=None):
+        with open(os.path.join(self.img_dir, name), "wb") as f:
+            f.write(tiny_png() if data is None else data)
+
+    async def upload(self, name, data=None, replace=False):
+        file = _stubs.WebUpload(name, tiny_png() if data is None else data)
+        return await self.call("local/replace" if replace else "local/upload", upload=file)
+
+    async def test_empty_gallery(self):
+        data = await self.ok("local")
+        self.assertEqual((data["images"], data["characters"], data["items"]), (0, 0, []))
+        # 图床列表的缓存里有 10 张，现在用的是它
+        self.assertEqual(data["remote_images"], 10)
+        self.assertFalse((await self.ok("overview"))["pool"]["local"])
+
+    async def test_upload_switches_pool_to_local(self):
+        response = await self.upload("原神!胡桃.jpg")
+        # 内容是 PNG：扩展名以实际格式为准
+        self.assertEqual(
+            response.data,
+            {"saved": True, "name": "原神!胡桃.png", "replaced": False, "first": True},
+        )
+        self.assertEqual(self.files(), ["原神!胡桃.png"])
+        with open(os.path.join(self.img_dir, "原神!胡桃.png"), "rb") as f:
+            self.assertEqual(f.read(), tiny_png())
+        response = await self.upload("C:\\fakepath\\独立角色.PNG")
+        self.assertEqual(response.data["name"], "独立角色.png")
+        self.assertFalse(response.data["first"])
+
+        # 本地有图片之后，抽老婆只用本地图片
+        overview = await self.ok("overview")
+        self.assertEqual(overview["pool"], {"images": 2, "characters": 2, "local": True})
+        replies, event = await self.say("抽老婆", uid="1005")
+        self.assertRegex(replies[0], "胡桃|独立角色")
+        image = event.replies[0].chain[-1]
+        self.assertEqual(image.kind, "file")
+        self.assertEqual(os.path.dirname(image.value), os.path.abspath(self.img_dir))
+
+    async def test_upload_rejects_bad_files(self):
+        cases = [
+            ("胡桃.jpg", b"<html><body>not an image</body></html>", 415),
+            ("胡桃.jpg", b"", 415),
+            ("胡桃.svg", tiny_png(), 400),
+            ("../../胡桃.txt", tiny_png(), 400),
+            ("..", tiny_png(), 400),
+            ("NUL.png", tiny_png(), 400),
+            ("胡<桃>.png", tiny_png(), 400),
+            ("", tiny_png(), 400),
+            (None, tiny_png(), 400),
+        ]
+        if importlib.util.find_spec("PIL"):
+            # 文件头像 PNG，后面是坏的
+            cases.append(("胡桃.png", tiny_png()[:20] + b"broken", 415))
+        for name, data, status in cases:
+            response = await self.upload(name, data)
+            self.assertEqual(response.status_code, status, (name, data[:12]))
+            self.assertEqual(response.data["status"], "error")
+        response = await self.call("local/upload")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.files(), [], "不合格的文件不能留在图库目录里")
+        # 目录以外也没有多出文件
+        self.assertEqual(sorted(os.listdir(os.path.join(self.data_dir, "img"))), ["wife"])
+
+    async def test_upload_path_is_stripped_not_followed(self):
+        """文件名里带的目录只取最后一段，存进图库目录本身"""
+        response = await self.upload("../../config/原神!刻晴.png")
+        self.assertEqual(response.data["name"], "原神!刻晴.png")
+        self.assertEqual(self.files(), ["原神!刻晴.png"])
+        self.assertNotIn("原神!刻晴.png", os.listdir(os.path.join(self.data_dir, "config")))
+
+    async def test_upload_size_limit(self):
+        with mock.patch.object(main, "MAX_UPLOAD_BYTES", 64):
+            response = await self.upload("胡桃.png", tiny_png() + b"\x00" * 64)
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(self.files(), [])
+
+    async def test_thumbs_for_todays_wives_outside_the_pool(self):
+        """今天的老婆是从图床抽的，之后图片池换成了本地图片：她的缩略图照样能取"""
+        self.put("独立角色.png")
+        self.assertNotIn(POOL[0], await self.plugin._load_wife_pool(refresh=False))
+        load = mock.AsyncMock(return_value={})
+        with mock.patch.object(self.plugin.thumbs, "load", load):
+            await self.ok("thumbs", body={"imgs": [POOL[0], POOL[3], "../x.png"]})
+        (sources,) = load.call_args.args
+        self.assertEqual(list(sources), [POOL[0]])
+        self.assertEqual(sources[POOL[0]][0], None)
+
+    async def test_upload_same_name(self):
+        self.put("Fate!Rin.png", tiny_png(b"\x00\x00\xff"))
+        before = read_bytes(os.path.join(self.img_dir, "Fate!Rin.png"))
+        response = await self.upload("fate!rin.png")
+        self.assertEqual(
+            response.data, {"saved": False, "reason": "exists", "name": "Fate!Rin.png"}
+        )
+        self.assertEqual(read_bytes(os.path.join(self.img_dir, "Fate!Rin.png")), before)
+
+        response = await self.upload("fate!rin.png", replace=True)
+        self.assertEqual(
+            response.data,
+            {"saved": True, "name": "Fate!Rin.png", "replaced": True, "first": False},
+        )
+        # 替换的是原来那个文件，没有多出一个只差大小写的
+        self.assertEqual(self.files(), ["Fate!Rin.png"])
+        self.assertEqual(read_bytes(os.path.join(self.img_dir, "Fate!Rin.png")), tiny_png())
+
+    async def test_list_search_sort_and_in_use(self):
+        for index, name in enumerate(["原神!胡桃.jpg", "原神!胡桃.png", "Fate!远坂凛.jpg", "独立角色.png"]):
+            self.put(name)
+            stamp = 1_700_000_000 + index * 60
+            os.utime(os.path.join(self.img_dir, name), (stamp, stamp))
+        # 目录里别的东西不算图片
+        self.put("说明.txt", b"hello")
+        os.makedirs(os.path.join(self.img_dir, "子目录.jpg"))
+        self.write_wives({"1001": "原神!胡桃.png"})
+
+        data = await self.ok("local")
+        self.assertEqual((data["images"], data["characters"], data["sort"]), (4, 3, "recent"))
+        self.assertEqual(data["bytes"], len(tiny_png()) * 4)
+        self.assertEqual(
+            [item["img"] for item in data["items"]],
+            ["独立角色.png", "Fate!远坂凛.jpg", "原神!胡桃.png", "原神!胡桃.jpg"],
+        )
+        self.assertEqual(
+            [item["img"] for item in data["items"] if item["used"]], ["原神!胡桃.png"]
+        )
+        item = data["items"][1]
+        self.assertEqual((item["name"], item["source"], item["bytes"]), ("远坂凛", "Fate", len(tiny_png())))
+        self.assertNotIn("mtime", item)
+
+        data = await self.ok("local", {"sort": "name", "size": "3", "page": "2"})
+        self.assertEqual((data["page"], data["pages"]), (2, 2))
+        self.assertEqual([item["img"] for item in data["items"]], ["独立角色.png"])
+        data = await self.ok("local", {"q": "胡桃", "sort": "乱写"})
+        self.assertEqual((data["matched"], data["images"], data["sort"]), (2, 4, "recent"))
+
+        # 缩略图接口认本地图片，用的是本地文件
+        load = mock.AsyncMock(return_value={})
+        with mock.patch.object(self.plugin.thumbs, "load", load):
+            await self.ok("thumbs", body={"imgs": ["独立角色.png", "说明.txt", "../x.png"]})
+        (sources,) = load.call_args.args
+        self.assertEqual(
+            sources, {"独立角色.png": (os.path.join(os.path.abspath(self.img_dir), "独立角色.png"), None)}
+        )
+
+    async def test_rename(self):
+        self.put("原神!胡桃.jpg")
+        self.put("原神!甘雨.jpg")
+        body = {"name": "原神!胡桃.jpg", "new_name": "原神!胡桃 新春.png"}
+        data = await self.ok("local/rename", body=body)
+        # 扩展名保持原来的，不听页面的
+        self.assertEqual(data, {"name": "原神!胡桃 新春.jpg", "key_changed": True})
+        self.assertEqual(self.files(), ["原神!甘雨.jpg", "原神!胡桃 新春.jpg"])
+
+        for body, status in (
+            ({"name": "原神!胡桃.jpg", "new_name": "原神!刻晴.jpg"}, 409),  # 已经不在了
+            ({"name": "原神!甘雨.jpg", "new_name": "原神!胡桃 新春.jpg"}, 409),  # 重名
+            ({"name": "原神!甘雨.jpg", "new_name": "原神!甘雨.jpg"}, 400),  # 没变
+            ({"name": "原神!甘雨.jpg", "new_name": "../原神!甘雨.jpg"}, 400),
+            ({"name": "原神!甘雨.jpg", "new_name": "原神!.jpg"}, 400),
+            ({"name": "../config/records.json", "new_name": "原神!刻晴.jpg"}, 409),
+            ({"name": None, "new_name": "原神!刻晴.jpg"}, 409),
+            ({"new_name": None}, 400),
+        ):
+            response = await self.call("local/rename", body=body)
+            self.assertEqual(response.status_code, status, body)
+        self.assertEqual(self.files(), ["原神!甘雨.jpg", "原神!胡桃 新春.jpg"])
+
+    async def test_delete(self):
+        for name in ("原神!胡桃.jpg", "原神!甘雨.jpg", "原神!刻晴.jpg"):
+            self.put(name)
+        self.put("说明.txt", b"keep me")
+        outside = os.path.join(self.data_dir, "config", "records.json")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write("{}")
+
+        names = ["原神!胡桃.jpg", "原神!胡桃.jpg", "不存在.jpg", "说明.txt", "../config/records.json", 7]
+        data = await self.ok("local/delete", body={"names": names})
+        self.assertEqual(data, {"removed": 1, "failed": [], "left": 2})
+        self.assertEqual(self.files(), ["原神!刻晴.jpg", "原神!甘雨.jpg", "说明.txt"])
+        self.assertTrue(os.path.isfile(outside))
+
+        with mock.patch("os.remove", side_effect=PermissionError("locked")):
+            data = await self.ok("local/delete", body={"names": ["原神!甘雨.jpg"]})
+        self.assertEqual(data, {"removed": 0, "failed": ["原神!甘雨.jpg"], "left": 2})
+
+        data = await self.ok("local/delete", body={"names": ["原神!甘雨.jpg", "原神!刻晴.jpg"]})
+        self.assertEqual(data, {"removed": 2, "failed": [], "left": 0})
+        # 本地删空之后改回图床的图片列表
+        self.assertFalse((await self.ok("overview"))["pool"]["local"])
+        self.assertEqual((await self.ok("pool"))["images"], 10)
+
+        for body in ({}, {"names": []}, {"names": "原神!胡桃.jpg"}, {"names": ["x.jpg"] * 201}):
+            response = await self.call("local/delete", body=body)
+            self.assertEqual(response.status_code, 400, body)
 
 
 def read_source_file(path: str) -> str:

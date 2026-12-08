@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import os
 import random
 import re
@@ -13,6 +14,28 @@ from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.event.filter import EventMessageType
 from astrbot.api.message_components import At, Plain, Image
 
+try:
+    from astrbot.api.web import error_response, json_response, request
+except ImportError:
+    # 没有插件页面功能的旧版 AstrBot：不注册 WebUI 面板，其余功能照常
+    error_response = json_response = request = None
+
+from .panel import (
+    MAX_DELETE,
+    MAX_UPLOAD_BYTES,
+    PanelError,
+    cleanup_report,
+    cleanup_token,
+    find_same_name,
+    group_detail,
+    group_summary,
+    list_group_ids,
+    local_image_name,
+    local_page,
+    member_gallery,
+    pool_page,
+    sniff_image_ext,
+)
 from .render import (
     DEFAULT_IMAGE_TYPE,
     DEFAULT_JPEG_QUALITY,
@@ -25,6 +48,7 @@ from .render import (
     SCALE_LEVELS,
     ThumbnailStore,
     image_url,
+    is_decodable_image,
     list_templates,
     load_card_template,
     load_rendered,
@@ -45,6 +69,7 @@ from .storage import (
     parse_image_list,
     plan_gallery_cleanup,
     sanitize_group_records,
+    save_bytes,
     save_json,
     save_text,
     seconds_until_next_midnight,
@@ -70,6 +95,10 @@ from .views import (
 #   texts.py    帮助内容、可自定义的回复与提示文案
 #   views.py    列表类回复（帮助、群老婆、图鉴、排行）的文字与卡片内容
 #   render.py   图片渲染辅助（模板、截图参数、缩略图）
+#   panel.py    WebUI 面板的数据
+# views/ 目录是 AstrBot 规定的插件页面目录（WebUI 面板的网页），和 views.py 没有关系
+
+PLUGIN_NAME = "astrbot_plugin_animewifex"
 
 # IANA 时区数据由 requirements.txt 声明的 tzdata 保证
 DEFAULT_TIMEZONE = "Asia/Shanghai"
@@ -111,6 +140,39 @@ BOARD_ARG = re.compile(r"榜?(?:[\s/、,，]*(?:图鉴|牛王|苦主)榜?)*")
 # 可以单独指定「始终发文字」的列表类指令
 VIEW_COMMANDS = ("老婆帮助", "群老婆", "老婆图鉴", "群老婆图鉴", "老婆排行")
 
+# WebUI 面板一次请求最多取多少张缩略图
+THUMBS_PER_REQUEST = 60
+# WebUI 面板里可以重置的次数类别
+RESET_LABELS = {"ntr": "牛老婆", "change": "换老婆"}
+# 本地图库的文件名不合要求时给页面的说明
+FILE_NAME_RULE = (
+    "这个名字不能用：角色名不能为空，不能含有 \\ / : * ? \" < > | 这些字符，"
+    "不能以点或 ! 开头，也不能太长"
+)
+
+
+def web_api(handler):
+    """WebUI 面板的后端接口：把处理过程中的各种失败转成页面能显示的错误响应"""
+
+    @functools.wraps(handler)
+    async def wrapper(self, *_args, **_kwargs):
+        # 这些接口的路由里没有动态片段，AstrBot 传来的额外参数用不上
+        try:
+            return await handler(self)
+        except PanelError as exc:
+            return error_response(str(exc), status_code=exc.status)
+        except DataUnreadable:
+            return error_response(
+                "数据暂时读不出来，这次没有处理，请稍后再试", status_code=503
+            )
+        except Exception:
+            logger.error("WebUI 面板的请求处理失败", exc_info=True)
+            return error_response(
+                "处理失败了，详细原因请看 AstrBot 日志", status_code=500
+            )
+
+    return wrapper
+
 
 # ==================== 主插件类 ====================
 
@@ -130,6 +192,9 @@ class WifePlugin(Star):
         # 正在刷新图片列表的任务，以及最近一次开始刷新的时间（time.monotonic）
         self._list_refresh_task = None
         self._list_tried_at = None
+        # 保护本地图库目录：WebUI 面板上传、改名、删除图片时，先看有没有重名再动文件
+        self._local_lock = asyncio.Lock()
+        self._register_web_apis()
 
     async def initialize(self):
         """插件加载完成后启动每天零点的清理任务
@@ -1938,6 +2003,512 @@ class WifePlugin(Star):
                 f"「清理图鉴 {CONFIRM_WORD}」执行，执行前会自动备份图鉴文件"
             )
         return "\n".join(lines)
+
+    # ==================== WebUI 面板 ====================
+    # 网页在 views/panel/，从 AstrBot WebUI 的插件详情页打开；下面是它调用的后端接口。
+    # 数据怎么整理成页面要的样子在 panel.py，这里负责校验参数、读写文件和加群锁。
+    # 接口由 AstrBot 按 WebUI 的登录状态鉴权。能登录 WebUI 的人本来就能改插件配置
+    # （包括管理员列表），所以这里不再另设权限；页面传来的参数仍然逐项校验。
+
+    def _register_web_apis(self):
+        """注册 WebUI 面板的后端接口；AstrBot 没有插件页面功能时什么都不做"""
+        register = getattr(self.context, "register_web_api", None)
+        if json_response is None or not callable(register):
+            return
+        routes = (
+            ("overview", self.web_overview, "GET", "面板总览"),
+            ("group", self.web_group, "GET", "一个群的数据"),
+            ("gallery", self.web_gallery, "GET", "某位群友的图鉴"),
+            ("pool", self.web_pool, "GET", "图库里的角色"),
+            ("thumbs", self.web_thumbs, "POST", "老婆缩略图"),
+            ("ntr", self.web_ntr, "POST", "开关牛老婆功能"),
+            ("reset", self.web_reset, "POST", "重置次数"),
+            ("swap/cancel", self.web_swap_cancel, "POST", "取消交换请求"),
+            ("cleanup", self.web_cleanup, "POST", "清理图鉴"),
+            ("local", self.web_local, "GET", "本地图库里的图片"),
+            ("local/upload", self.web_local_upload, "POST", "上传图片到本地图库"),
+            ("local/replace", self.web_local_replace, "POST", "上传并替换同名图片"),
+            ("local/rename", self.web_local_rename, "POST", "给本地图片改名"),
+            ("local/delete", self.web_local_delete, "POST", "删除本地图片"),
+        )
+        try:
+            for endpoint, handler, method, desc in routes:
+                # 路由必须以插件名开头，页面里调用时只写后面这一段
+                register(f"/{PLUGIN_NAME}/{endpoint}", handler, [method], desc)
+        except Exception:
+            logger.error(
+                "注册 WebUI 面板的接口失败，面板用不了，群里的指令不受影响", exc_info=True
+            )
+
+    def _known_groups(self) -> list[str]:
+        """有数据的群号。页面传来的群号只有在这里面才会被用来拼文件路径"""
+        return list_group_ids(
+            (self.config_dir, self.profile_dir),
+            (*self.records.values(), self.swap_requests, self.ntr_statuses),
+        )
+
+    def _web_group_id(self, value) -> str:
+        """校验页面传来的群号，不是有数据的群时抛出 PanelError"""
+        gid = str(value).strip() if isinstance(value, (str, int)) else ""
+        if gid not in self._known_groups():
+            raise PanelError("没有这个群的数据，刷新页面再试试", 404)
+        return gid
+
+    @staticmethod
+    async def _web_body() -> dict:
+        """POST 请求里的 JSON；不是 JSON 对象时当作空的"""
+        body = await request.json(default={})
+        return body if isinstance(body, dict) else {}
+
+    @staticmethod
+    def _web_user() -> str:
+        """当前登录 WebUI 的用户名，写日志用"""
+        return str(getattr(request, "username", None) or "未知用户")
+
+    def _pool_is_local(self) -> bool:
+        """现在用的是不是本地图库（img/wife 目录里有图片时只用本地图库）"""
+        try:
+            with os.scandir(self.img_dir) as entries:
+                return any(e.is_file() and is_image_name(e.name) for e in entries)
+        except OSError:
+            return False
+
+    @web_api
+    async def web_overview(self):
+        """面板总览：有数据的群，以及图片池的情况"""
+        today = get_today(self.tz)
+        groups = []
+        for gid in self._known_groups():
+            try:
+                cfg = self.load_group_config(gid)
+            except DataUnreadable:
+                # 一个群的文件暂时读不出来时，其余的群照常显示
+                cfg = {}
+            groups.append(
+                group_summary(
+                    gid,
+                    cfg,
+                    self.load_group_profiles(gid),
+                    today,
+                    self.ntr_statuses.get(gid, True),
+                )
+            )
+            # 群多的时候让出事件循环，不卡住群里的指令
+            await asyncio.sleep(0)
+        groups.sort(key=lambda group: -group["wives_today"])
+        pool = await self._load_wife_pool(refresh=False)
+        return json_response(
+            {
+                "today": today,
+                "groups": groups,
+                "pool": {
+                    "images": len(pool),
+                    "characters": len({wife_key(img) for img in pool} - {""}),
+                    "local": self._pool_is_local(),
+                },
+            }
+        )
+
+    @web_api
+    async def web_group(self):
+        """一个群的数据：今天的老婆、图鉴、排行、今天用掉的次数、交换请求"""
+        gid = self._web_group_id(request.query.get("gid"))
+        return json_response(
+            group_detail(
+                gid,
+                self.load_group_config(gid),
+                self.load_group_profiles(gid),
+                get_today(self.tz),
+                self.ntr_statuses.get(gid, True),
+                self.records,
+                self.swap_requests,
+                {
+                    "ntr": self.ntr_max,
+                    "change": self.change_max_per_day,
+                    "reset": self.reset_max_uses_per_day,
+                    "swap": self.swap_max_per_day,
+                },
+                await self._wife_pool_keys(),
+            )
+        )
+
+    @web_api
+    async def web_gallery(self):
+        """某位群友的图鉴，带分页"""
+        gid = self._web_group_id(request.query.get("gid"))
+        uid = request.query.get("uid")
+        profiles = self.load_group_profiles(gid)
+        if not isinstance(uid, str) or uid not in profiles:
+            raise PanelError("这位群友还没有图鉴记录", 404)
+        return json_response(
+            member_gallery(
+                profiles,
+                uid,
+                request.query.get("page", 1, type=int),
+                request.query.get("size", 24, type=int),
+                await self._wife_pool_keys(),
+                await self._wife_images_by_key(),
+            )
+        )
+
+    @web_api
+    async def web_pool(self):
+        """图库里的角色，可以搜索，带分页；只用手上已有的图片列表，不联网"""
+        return json_response(
+            pool_page(
+                await self._load_wife_pool(refresh=False),
+                request.query.get("q", ""),
+                request.query.get("page", 1, type=int),
+                request.query.get("size", 30, type=int),
+            )
+        )
+
+    @web_api
+    async def web_thumbs(self):
+        """一批老婆缩略图 {图片标识: data URI}，和图片卡片用的是同一份缓存
+
+        页面在受限的 iframe 里，带不了登录信息去直接取图片，所以缩略图内嵌在 JSON 里。
+        只认图片池里有的、或今天被群友抽到的图片标识：它会被用来读本地文件、拼图床地址。
+        """
+        imgs = (await self._web_body()).get("imgs")
+        if not isinstance(imgs, list):
+            raise PanelError("imgs 必须是一个列表")
+        wanted = list(
+            dict.fromkeys(img for img in imgs[:THUMBS_PER_REQUEST] if isinstance(img, str))
+        )
+        allowed = set(await self._load_wife_pool(refresh=False))
+        if any(img not in allowed for img in wanted):
+            # 今天的老婆可能不在现在的图片池里：抽到之后图片池从图床换成了本地图片，或者反过来
+            allowed |= self._images_in_use()
+        sources = {}
+        for img in wanted:
+            if img in allowed:
+                local_path = self._local_image_path(img)
+                url = None if local_path else image_url(self.image_base_url, img)
+                sources[img] = (local_path, url)
+        return json_response({"thumbs": await self.thumbs.load(sources)})
+
+    # ---------- 本地图库 ----------
+    # 管理数据目录 img/wife 里的图片。这个目录里有图片时，抽老婆只用这里的图片，
+    # 不再使用图床（见 _read_wife_pool）；这条规则不在这里改，页面上会写明。
+    # 页面传来的文件名只在两种情况下被用来动文件：通过了 local_image_name 的校验（新建），
+    # 或者和目录里现有的文件名完全相同（改名、删除）。
+
+    def _scan_local_images(self) -> list[tuple[str, int, float]]:
+        """本地图库里的图片 [(文件名, 字节数, 修改时间)]；同步读目录，放到线程里调用
+
+        只看目录的第一层，认图片的规则和抽老婆时一致；目录读不了时抛出 OSError。
+        """
+        files = []
+        with os.scandir(self.img_dir) as entries:
+            for entry in entries:
+                if entry.is_file() and is_image_name(entry.name):
+                    stat = entry.stat()
+                    files.append((entry.name, stat.st_size, stat.st_mtime))
+        return files
+
+    def _images_in_use(self) -> set[str]:
+        """今天被某位群友抽到的图片标识（所有群）"""
+        today = get_today(self.tz)
+        used = set()
+        for gid in self._known_groups():
+            try:
+                cfg = self.load_group_config(gid)
+            except DataUnreadable:
+                continue
+            for uid, wife in cfg.items():
+                if has_today_wife(cfg, uid, today) and isinstance(wife.get("img"), str):
+                    used.add(wife["img"])
+        return used
+
+    def _cached_list_size(self) -> int:
+        """图床图片列表的缓存里有多少张图片；不联网，没有缓存时为 0"""
+        try:
+            with open(self.wife_list_cache_file, "r", encoding="utf-8") as f:
+                return len(parse_image_list(f.read())[0])
+        except (OSError, UnicodeDecodeError):
+            return 0
+
+    @staticmethod
+    async def _read_upload(upload) -> bytes:
+        """把上传的文件读进内存，超过体积上限时抛出 PanelError
+
+        先整个读进来、确认是图片之后再落盘，图库目录里不会留下半截文件或不是图片的东西。
+        """
+        try:
+            await upload.seek(0)
+        except Exception:
+            pass
+        chunks = []
+        total = 0
+        while True:
+            block = await upload.read(1024 * 1024)
+            if not block:
+                break
+            total += len(block)
+            if total > MAX_UPLOAD_BYTES:
+                limit = MAX_UPLOAD_BYTES // (1024 * 1024)
+                raise PanelError(f"图片太大了，单张不能超过 {limit} MB", 413)
+            chunks.append(block)
+        return b"".join(chunks)
+
+    @web_api
+    async def web_local(self):
+        """本地图库里的图片，可以搜索、换排序方式，带分页"""
+        files = await asyncio.to_thread(self._scan_local_images)
+        return json_response(
+            local_page(
+                files,
+                self._images_in_use(),
+                self._cached_list_size(),
+                request.query.get("q", ""),
+                request.query.get("sort", ""),
+                request.query.get("page", 1, type=int),
+                request.query.get("size", 30, type=int),
+            )
+        )
+
+    async def _web_local_save(self, overwrite: bool):
+        """把上传的一张图片存进本地图库
+
+        文件名就是角色的名字（「作品!角色.jpg」），由页面在上传前拼好；扩展名以图片的
+        实际格式为准。已经有同名图片时，overwrite 为 False 不动它，回一个 saved=False。
+        """
+        upload = (await request.files()).get("file")
+        if upload is None or not callable(getattr(upload, "read", None)):
+            raise PanelError("没有收到图片")
+        # 有的浏览器会带上本机的目录，只取最后一段
+        raw = str(getattr(upload, "filename", None) or "").replace("\\", "/")
+        name = local_image_name(raw.rsplit("/", 1)[-1])
+        if not name:
+            raise PanelError(FILE_NAME_RULE)
+        data = await self._read_upload(upload)
+        ext = sniff_image_ext(data)
+        if ext is None or not await asyncio.to_thread(is_decodable_image, data):
+            raise PanelError(
+                "这个文件不是能用的图片，支持 JPG、PNG、WebP、GIF、BMP", 415
+            )
+        name = os.path.splitext(name)[0] + ext
+
+        async with self._local_lock:
+            existing = [f[0] for f in await asyncio.to_thread(self._scan_local_images)]
+            same = find_same_name(existing, name)
+            if same and not overwrite:
+                return json_response({"saved": False, "reason": "exists", "name": same})
+            # 替换时沿用原来那个文件的名字：只有大小写不同时不会多出一个文件
+            target = same or name
+            await asyncio.to_thread(
+                save_bytes, os.path.join(self.img_dir, target), data
+            )
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）往本地图库"
+            f"{'替换' if same else '添加'}了图片 {target}（{len(data)} 字节）"
+        )
+        return json_response(
+            {
+                "saved": True,
+                "name": target,
+                "replaced": bool(same),
+                # 这是本地图库的第一张图片：从现在起抽老婆只用本地图库
+                "first": not existing,
+            }
+        )
+
+    @web_api
+    async def web_local_upload(self):
+        """上传一张图片；已经有同名图片时不覆盖"""
+        return await self._web_local_save(overwrite=False)
+
+    @web_api
+    async def web_local_replace(self):
+        """上传一张图片；已经有同名图片时替换它"""
+        return await self._web_local_save(overwrite=True)
+
+    @web_api
+    async def web_local_rename(self):
+        """给本地图库里的一张图片改名（改的是「作品!角色」，扩展名保持不变）"""
+        body = await self._web_body()
+        old = body.get("name")
+        new = local_image_name(body.get("new_name"))
+        if not new:
+            raise PanelError(FILE_NAME_RULE)
+        async with self._local_lock:
+            existing = [f[0] for f in await asyncio.to_thread(self._scan_local_images)]
+            if not isinstance(old, str) or old not in existing:
+                raise PanelError("这张图片已经不在本地图库里了，刷新页面再试试", 409)
+            new = os.path.splitext(new)[0] + os.path.splitext(old)[1]
+            if new == old:
+                raise PanelError("新名字和原来的一样")
+            if find_same_name(existing, new, ignore=old):
+                raise PanelError("本地图库里已经有同名的图片了", 409)
+            os.rename(os.path.join(self.img_dir, old), os.path.join(self.img_dir, new))
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）把本地图片 {old} 改名为 {new}"
+        )
+        return json_response(
+            {
+                "name": new,
+                # 角色变了：图鉴里按旧名字记下的记录要用「清理图鉴」处理
+                "key_changed": wife_key(old) != wife_key(new),
+            }
+        )
+
+    @web_api
+    async def web_local_delete(self):
+        """删除本地图库里的图片；只删目录里确实有的，已经不在的当作删掉了"""
+        names = (await self._web_body()).get("names")
+        if not isinstance(names, list) or not names:
+            raise PanelError("没有选中要删除的图片")
+        if len(names) > MAX_DELETE:
+            raise PanelError(f"一次最多删除 {MAX_DELETE} 张，请分几次删")
+        removed = []
+        failed = []
+        async with self._local_lock:
+            existing = {f[0] for f in await asyncio.to_thread(self._scan_local_images)}
+            for name in dict.fromkeys(n for n in names if isinstance(n, str)):
+                if name not in existing:
+                    continue
+                try:
+                    os.remove(os.path.join(self.img_dir, name))
+                    removed.append(name)
+                except OSError:
+                    logger.error(f"删除本地图片 {name} 失败", exc_info=True)
+                    failed.append(name)
+        if removed:
+            logger.info(
+                f"WebUI 面板（{self._web_user()}）删除了 {len(removed)} 张本地图片：{removed}"
+            )
+        return json_response(
+            {
+                "removed": len(removed),
+                "failed": failed,
+                # 本地图库删空之后，抽老婆改回使用图床的图片列表
+                "left": len(existing) - len(removed),
+            }
+        )
+
+    @web_api
+    async def web_ntr(self):
+        """开启或关闭一个群的牛老婆功能，和群里的「切换ntr开关状态」改的是同一个开关"""
+        body = await self._web_body()
+        gid = self._web_group_id(body.get("gid"))
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise PanelError("enabled 必须是 true 或 false")
+        async with self.get_group_lock(gid):
+            self.ntr_statuses[gid] = enabled
+            self.save_ntr_statuses()
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）{'开启' if enabled else '关闭'}了"
+            f"群 {gid} 的牛老婆功能"
+        )
+        return json_response({"ntr_on": enabled})
+
+    @web_api
+    async def web_reset(self):
+        """重置某位群友今天的牛老婆或换老婆次数，等同于管理员在群里「重置牛 / 重置换 @TA」"""
+        body = await self._web_body()
+        gid = self._web_group_id(body.get("gid"))
+        category = body.get("category")
+        uid = body.get("uid")
+        if category not in RESET_LABELS:
+            raise PanelError("只能重置牛老婆或换老婆的次数")
+        async with self.get_group_lock(gid):
+            grp = self.records[category].get(gid, {})
+            if not isinstance(uid, str) or uid not in grp:
+                raise PanelError("这位群友今天没有用过次数，不需要重置", 409)
+            del grp[uid]
+            self.save_records()
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）重置了群 {gid} 用户 {uid} 的"
+            f"{RESET_LABELS[category]}次数"
+        )
+        return json_response({"reset": True})
+
+    @web_api
+    async def web_swap_cancel(self):
+        """取消一条待处理的交换请求；今天发起的请求用掉的次数返还给发起者"""
+        body = await self._web_body()
+        gid = self._web_group_id(body.get("gid"))
+        uid = body.get("uid")
+        today = get_today(self.tz)
+        refunded = False
+        async with self.get_group_lock(gid):
+            grp = self.swap_requests.get(gid, {})
+            if not isinstance(uid, str) or uid not in grp:
+                raise PanelError("这条交换请求已经不在了", 409)
+            req = grp.pop(uid)
+            if not grp:
+                self.swap_requests.pop(gid, None)
+            rec = self.records["swap"].get(gid, {}).get(uid)
+            if (
+                req.get("date") == today
+                and rec
+                and rec.get("date") == today
+                and rec.get("count", 0) > 0
+            ):
+                rec["count"] -= 1
+                refunded = True
+                self.save_records()
+            self.save_swap_requests()
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）取消了群 {gid} 用户 {uid} 发起的交换请求"
+        )
+        return json_response({"cancelled": True, "refunded": refunded})
+
+    @web_api
+    async def web_cleanup(self):
+        """清理图鉴：不带 token 时只预览；带着预览时拿到的 token 才执行
+
+        规则和群里的「清理图鉴」相同（见 clean_gallery）。执行前重新算一遍方案，
+        和预览时的不一样（图鉴或图片列表在这期间变了）就不执行，把新的预览交回去。
+        执行前同样先备份图鉴文件。
+        """
+        body = await self._web_body()
+        gid = self._web_group_id(body.get("gid"))
+        token = body.get("token")
+        # 以现在能拿到的图片列表为准；拿不到列表时无从判断，什么都不做
+        pool_keys = {wife_key(img) for img in await self._load_wife_pool()} - {""}
+        if not pool_keys:
+            raise PanelError("拿不到图片列表，没法判断哪些是旧记录，请稍后再试", 503)
+
+        path = os.path.join(self.profile_dir, f"{gid}.json")
+        state = "preview"
+        backup = ""
+        async with self.get_group_lock(gid):
+            try:
+                profiles = self.load_group_profiles(gid, strict=True)
+            except OSError as exc:
+                raise DataUnreadable(path) from exc
+            plan = plan_gallery_cleanup(profiles, pool_keys)
+            digest = cleanup_token(gid, plan)
+            if token is not None and plan["stale"]:
+                if token == digest:
+                    # 先备份再改；备份或保存失败时图鉴文件保持原样
+                    backup = backup_file(path, self.tz)
+                    apply_gallery_cleanup(profiles, plan)
+                    self.save_group_profiles(gid, profiles)
+                    # 群里预览过的方案也跟着作废
+                    self._cleanup_previews.pop(gid, None)
+                    state = "done"
+                else:
+                    state = "changed"
+        if state == "done":
+            logger.info(
+                f"WebUI 面板（{self._web_user()}）清理了群 {gid} 的图鉴："
+                f"改名 {plan['renamed']} 条 {plan['rename']}"
+                f"（其中按角色名认出的：{plan['guessed']}）；"
+                f"删除 {plan['removed']} 条 {plan['remove']}；备份在 {backup}"
+            )
+        return json_response(
+            cleanup_report(
+                plan,
+                len(pool_keys),
+                state,
+                digest,
+                f"profile/{os.path.basename(backup)}" if backup else "",
+            )
+        )
 
     # ==================== 定时清理 ====================
 

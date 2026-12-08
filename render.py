@@ -238,6 +238,18 @@ def make_thumbnail(source) -> bytes | None:
         return None
 
 
+def is_decodable_image(data: bytes) -> bool:
+    """图片内容能不能正常解码，用来挡住文件头像图片、实际已经损坏的文件
+
+    同步函数，含解码，调用方需放到线程里执行。没有 Pillow 时无从判断，当作可以。
+    """
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        return True
+    return make_thumbnail(data) is not None
+
+
 class ThumbnailStore:
     """把老婆图片缩成小图并缓存到数据目录，以 data URI 形式内嵌进卡片
 
