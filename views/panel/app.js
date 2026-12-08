@@ -12,6 +12,7 @@ const TABS = [
   ["groups", "群数据"],
   ["pool", "图库浏览"],
   ["local", "本地图片"],
+  ["settings", "设置"],
 ];
 const SECTIONS = [
   ["wives", "今日老婆"],
@@ -61,6 +62,12 @@ const state = {
   localQuery: "",
   localSort: "recent",
   localSelected: new Set(), // 选中的本地图片（文件名）
+  theme: "auto", // 面板外观：auto=跟随 WebUI，light / dark=固定为日间 / 夜间
+  settings: null, // 设置页的内容：分组、配置定义、现在的值
+  settingsFailed: "",
+  draft: {}, // 设置页里还没保存的修改 {配置键: 值}；文案类是 {配置键: {文案键: 文字}}
+  invalid: new Set(), // 填的不是数字的数值配置
+  textsOpen: new Set(), // 展开着的文案分组
   busy: false,
 };
 
@@ -302,6 +309,8 @@ async function loadOverview() {
   try {
     state.overview = await bridge.apiGet("overview");
     state.failed = "";
+    state.theme = state.overview.theme || "auto";
+    applyTheme();
   } catch (error) {
     state.failed = errorText(error);
     render();
@@ -396,6 +405,7 @@ async function refresh() {
   // 正在看的那一页就算上次没取到，也重新取
   if (state.pool || state.tab === "pool") loadPool(state.pool ? state.pool.page : 1);
   if (state.local || state.tab === "local") loadLocal(state.local ? state.local.page : 1);
+  if (state.settings || state.tab === "settings") loadSettings();
 }
 
 /** 本地图片变了之后：图片池跟着变，总览、图库浏览和本地图片都重新取 */
@@ -447,9 +457,11 @@ async function runCleanup(token) {
 // ==================== 画页面 ====================
 
 function render() {
-  const views = { groups: groupsView, pool: poolView, local: localView };
-  // 没有选中本地图片时底部的操作条是 null，不能交给 replaceChildren
-  app.replaceChildren(...[header(), views[state.tab](), selectionDock()].filter(Boolean));
+  const views = { groups: groupsView, pool: poolView, local: localView, settings: settingsView };
+  // 底部的操作条不需要显示时是 null，不能交给 replaceChildren
+  app.replaceChildren(
+    ...[header(), views[state.tab](), selectionDock(), settingsDock()].filter(Boolean),
+  );
   loadThumbs();
 }
 
@@ -478,6 +490,7 @@ function header() {
     render();
     if (id === "pool" && !state.pool) loadPool(1);
     if (id === "local" && !state.local) loadLocal(1);
+    if (id === "settings" && !state.settings) loadSettings();
   };
   return h(
     "div",
@@ -489,7 +502,12 @@ function header() {
       h("h1", { class: "title", "data-text": "二次元老婆" }, "二次元老婆"),
       h("div", { class: "hearts", "aria-hidden": "true" }, h("i"), h("i"), h("i")),
       h("div", { class: "meta" }, meta),
-      button("刷新", refresh, "refresh"),
+      h(
+        "div",
+        { class: "tools" },
+        themeButton(),
+        button("刷新", refresh),
+      ),
     ),
     h(
       "nav",
@@ -1192,15 +1210,21 @@ function localView() {
       "div",
       { class: "panel" },
       secTitle("本地图片", "数据目录的 img/wife"),
+      h("p", { class: local.images ? "notice" : "notice warn" }, localNotice(local)),
       h(
-        "p",
-        { class: local.images ? "notice" : "notice warn" },
-        local.images
-          ? `抽老婆当前仅使用此处的 ${local.images} 张图片` +
-              (local.remote_images ? `，图床列表中的 ${local.remote_images} 张不参与。` : "。") +
-              "将此处的图片全部删除后，会恢复使用图床。"
-          : "此处暂无图片，抽老婆使用图床的图片列表。" +
-            "注意：此处存在图片后，抽老婆将仅使用本地图片，不再使用图床。",
+        "div",
+        { class: "row mt" },
+        local.syncing
+          ? [
+              h("span", { class: "chip on" }, "正在与图床同步"),
+              button("查看进度", () => syncDialog(true), "primary"),
+            ]
+          : button("与图床同步", () => syncDialog(false), "primary"),
+        h(
+          "span",
+          { class: "hint grow" },
+          "下载图床新增的图片，更新图床已替换的图片，删除图床已删除的图片；开始前会先列出具体内容。",
+        ),
       ),
       zone,
     ),
@@ -1210,11 +1234,19 @@ function localView() {
           { class: "panel" },
           form,
           h(
-            "p",
-            { class: "hint mt" },
-            `共 ${local.images} 张图片、${local.characters} 位角色，占用 ${formatBytes(local.bytes)}`,
-            state.localQuery ? `；找到 ${local.matched} 张` : "",
-            "。点击图片左上角的圆圈可多选。",
+            "div",
+            { class: "row mt" },
+            h(
+              "span",
+              { class: "hint grow" },
+              `共 ${local.images} 张图片、${local.characters} 位角色，占用 ${formatBytes(local.bytes)}`,
+              state.localQuery ? `；找到 ${local.matched} 张` : "",
+              "。点击图片左上角的圆圈可多选。",
+            ),
+            button("全部删除", () => clearLocalDialog(local), "small danger", {
+              disabled: local.syncing,
+              title: local.syncing ? "正在与图床同步，完成或停止后才能删除" : "删除全部本地图片",
+            }),
           ),
         )
       : null,
@@ -1252,6 +1284,36 @@ function localCard(item) {
       ),
     ],
   });
+}
+
+/**
+ * 本地图片页上方的说明：抽老婆现在用的是哪一边的图片。
+ * 本地的图片可能就是从图床下载的同一批，所以按角色对照已保存的图床列表，
+ * 说明图床的角色里有多少位本地也有、多少位现在抽不到。这份列表不会自动更新
+ * （只在与图床同步的预览时更新），所以写明它的更新时间。
+ */
+function localNotice(local) {
+  if (!local.images) {
+    return (
+      "此处暂无图片，抽老婆使用图床的图片列表。" +
+      "注意：此处存在图片后，抽老婆将仅使用本地图片，不再使用图床。"
+    );
+  }
+  const remote = local.remote || { characters: 0, covered: 0, updated: "" };
+  const missing = remote.characters - remote.covered;
+  const stamp = remote.updated ? `（图床列表更新于 ${remote.updated}）` : "";
+  let compare = "";
+  if (remote.characters && !missing) {
+    compare = `图床列表中的 ${remote.characters} 位角色本地均已包含${stamp}。`;
+  } else if (remote.characters) {
+    compare =
+      `图床列表共 ${remote.characters} 位角色，其中 ${remote.covered} 位本地已有，` +
+      `其余 ${missing} 位当前不会被抽到${stamp}。`;
+  }
+  return (
+    `抽老婆当前仅使用本地图片（${local.images} 张、${local.characters} 位角色），` +
+    `不使用图床。${compare}将本地图片全部删除后，会恢复使用图床。`
+  );
 }
 
 /** 选中了本地图片时，页面底部的操作条 */
@@ -1300,7 +1362,9 @@ async function deleteLocal(items) {
     lines: [
       names.length === 1 ? `确认删除「${names[0]}」？` : `确认删除选中的 ${names.length} 张图片？`,
       "文件会从数据目录中删除，无法恢复。图鉴中已解锁的记录不受影响。",
-      used ? `其中 ${used} 张当天已被群成员抽到，删除后当天查老婆时无法发送对应图片。` : "",
+      used
+        ? `其中 ${used} 张当天已被群成员抽到，删除后当天查老婆时改用图床中的同名图片；图床中没有时只发送文字。`
+        : "",
       all ? "这是全部的本地图片，删除后抽老婆会恢复使用图床的图片列表。" : "",
     ].filter(Boolean),
     confirm: "删除",
@@ -1326,6 +1390,119 @@ async function deleteLocal(items) {
     state.busy = false;
   }
   await afterLocalChange();
+}
+
+// 「全部删除」里，勾选确认之后要等这么多秒才能点删除
+const CLEAR_COUNTDOWN = 5;
+
+/**
+ * 删除全部本地图片。删除不能撤销，而且一次就是整个图库，所以比普通的确认多两道：
+ * 先勾选「我已理解该操作不可恢复」，勾选后倒计时 CLEAR_COUNTDOWN 秒，删除按钮才能点。
+ * 取消勾选会停掉倒计时，再勾选时重新开始。
+ */
+function clearLocalDialog(local) {
+  let timer = 0;
+  let busy = false;
+  showDialog(
+    (close) => {
+      const check = h("input", { type: "checkbox" });
+      const status = h("p", { class: "hint" });
+      const confirm = button("全部删除", run, "danger solid", { disabled: true });
+      const cancel = button("取消", () => close());
+
+      function show(left) {
+        confirm.disabled = busy || !check.checked || left > 0;
+        confirm.textContent = check.checked && left > 0 ? `全部删除（${left}）` : "全部删除";
+        if (!check.checked) status.textContent = `勾选后开始 ${CLEAR_COUNTDOWN} 秒倒计时。`;
+        else if (left > 0) status.textContent = `${left} 秒后可以点击「全部删除」。`;
+        else status.textContent = "倒计时结束，可以点击「全部删除」。";
+      }
+
+      check.addEventListener("change", () => {
+        clearInterval(timer);
+        if (!check.checked) {
+          show(CLEAR_COUNTDOWN);
+          return;
+        }
+        let left = CLEAR_COUNTDOWN;
+        show(left);
+        timer = setInterval(() => {
+          left -= 1;
+          show(left);
+          if (left <= 0) clearInterval(timer);
+        }, 1000);
+      });
+
+      async function run() {
+        if (busy || confirm.disabled) return;
+        busy = true;
+        check.disabled = true;
+        cancel.disabled = true;
+        confirm.disabled = true;
+        confirm.textContent = "正在删除…";
+        try {
+          const result = await bridge.apiPost("local/clear", {
+            confirm: true,
+            count: local.images,
+          });
+          thumbCache.clear();
+          thumbTried.clear();
+          state.localSelected.clear();
+          if (result.failed) {
+            toast(
+              `已删除 ${result.removed} 张，另有 ${result.failed} 张删除失败，原因见 AstrBot 日志`,
+              true,
+            );
+          } else {
+            toast(`已删除全部 ${result.removed} 张本地图片，抽老婆恢复使用图床`);
+          }
+        } catch (error) {
+          toast(errorText(error), true);
+        }
+        busy = false;
+        close(true);
+      }
+
+      show(CLEAR_COUNTDOWN);
+      return [
+        h("h2", null, "删除全部本地图片"),
+        h(
+          "p",
+          null,
+          `将删除本地图片中的全部 ${local.images} 张图片（${local.characters} 位角色，` +
+            `占用 ${formatBytes(local.bytes)}）。`,
+        ),
+        h(
+          "p",
+          null,
+          "删除后抽老婆恢复使用图床的图片列表。图鉴中已解锁的记录不受影响；" +
+            "img/wife 目录中的子目录和非图片文件不会被删除。",
+        ),
+        local.used
+          ? h(
+              "p",
+              null,
+              `其中 ${local.used} 张当天已被群成员抽到，删除后当天查老婆时改用图床中的同名图片；` +
+                "图床中没有时只发送文字。",
+            )
+          : null,
+        h(
+          "div",
+          { class: "notice warn risk" },
+          h("b", null, "风险提示"),
+          h("p", null, "此操作无法撤销。"),
+          h("label", null, check, "我已理解该操作不可恢复"),
+          status,
+        ),
+        h("div", { class: "actions" }, cancel, confirm),
+      ];
+    },
+    { locked: () => busy },
+  ).then(async (requested) => {
+    clearInterval(timer);
+    // 发出过删除请求（不论成功与否）才需要重新获取本地图片页
+    if (requested) await afterLocalChange();
+  });
 }
 
 function renameDialog(item) {
@@ -1369,7 +1546,11 @@ function renameDialog(item) {
         h("label", { class: "field" }, h("span", null, "作品"), fields.source),
         h("label", { class: "field" }, h("span", null, "角色名"), fields.chara),
         item.used
-          ? h("p", { class: "notice warn" }, "该图片当天已被群成员抽到，改名后当天查老婆时无法发送该图片。")
+          ? h(
+              "p",
+              { class: "notice warn" },
+              "该图片当天已被群成员抽到，改名后当天查老婆时改用图床中的同名图片；图床中没有时只发送文字。",
+            )
           : null,
         error,
         h("div", { class: "actions" }, button("取消", () => close()), save),
@@ -1561,6 +1742,708 @@ function uploadDialog(files) {
   });
 }
 
+// ---------- 与图床同步 ----------
+// 弹窗里分三步：获取图床列表并预览方案 → 确认 → 显示进度和结果。
+// 同步在服务器后台进行，关掉弹窗不会中断；再次打开时接着看进度。
+
+const SYNC_POLL_MS = 1500;
+
+/** 可以折叠的文件名清单；items 可能只是前一部分，count 是总数 */
+function nameList(title, group, open = false) {
+  const rest = group.count - group.items.length;
+  return h(
+    "details",
+    { class: "texts", open },
+    h("summary", null, title),
+    h(
+      "ul",
+      { class: "changes" },
+      group.items.map((name) => h("li", null, name)),
+    ),
+    rest > 0 ? h("p", { class: "hint" }, `另有 ${rest} 张未在此处列出。`) : null,
+  );
+}
+
+function syncDialog(resume) {
+  let open = true;
+  let timer = 0;
+  let stopRequested = false;
+  showDialog(
+    (close) => {
+      const body = h("div", null, h("p", { class: "hint" }, "正在获取图床的图片列表…"));
+      const show = (...nodes) => body.replaceChildren(...nodes.flat(Infinity).filter(Boolean));
+      const actions = (...buttons) => h("div", { class: "actions" }, buttons);
+      const fail = (error) =>
+        show(
+          h("p", { class: "notice warn" }, errorText(error)),
+          actions(button("关闭", () => close())),
+        );
+
+      // ---- 第三步：进度和结果 ----
+      function showProgress(progress) {
+        if (progress.state === "running") {
+          const applying = progress.phase === "apply";
+          const percent = progress.total ? (progress.done / progress.total) * 100 : 100;
+          show(
+            h(
+              "p",
+              null,
+              applying
+                ? "正在将下载的图片放入图库…"
+                : `正在下载：${progress.done} / ${progress.total} 张` +
+                    (progress.failed ? `，失败 ${progress.failed} 张` : ""),
+            ),
+            h("div", { class: "bar" }, h("i", { style: { width: `${percent}%` } })),
+            h(
+              "p",
+              { class: "hint" },
+              applying
+                ? "同步在后台进行，关闭此窗口不会中断。这一步很快完成，期间无法停止。"
+                : "同步在后台进行，关闭此窗口不会中断。下载完成后才会改动本地图片。",
+            ),
+            actions(
+              // 已经在改动本地图片时停不下来，不提供停止
+              applying ? null : button("停止同步", stop, "danger"),
+              button("在后台继续", () => close(), "primary"),
+            ),
+          );
+          return;
+        }
+        if (progress.state === "idle") {
+          show(h("p", null, "当前没有进行中的同步。"), actions(button("关闭", () => close())));
+          return;
+        }
+        // 下载到的内容和图床的大小清单对不上：多半是图床刚替换过图片，CDN 还在给旧内容
+        const mismatchNote = progress.mismatched
+          ? `其中 ${progress.mismatched} 张下载到的内容与图床清单中的大小不一致，` +
+            "可能是图床刚更新、CDN 缓存尚未刷新，请稍后再同步。"
+          : "";
+        const failedNote = progress.failed
+          ? `有 ${progress.failed} 张下载失败，再次同步时会重试。${mismatchNote}`
+          : "";
+        let text;
+        let warn = false;
+        if (progress.state === "done") {
+          text =
+            // 点停止时图片已经开始放入图库：停不下来，等到的是完成的结果
+            (stopRequested ? "停止时图片已开始放入图库，无法中断。" : "") +
+            `同步完成：新增 ${progress.added} 张，更新 ${progress.updated} 张，` +
+            `删除 ${progress.deleted} 张。` +
+            failedNote +
+            (progress.delete_failed
+              ? `有 ${progress.delete_failed} 张未能删除，原因见 AstrBot 日志。`
+              : "");
+          warn = Boolean(progress.failed || progress.delete_failed);
+        } else if (progress.state === "cancelled") {
+          text =
+            `同步已停止，本地图片没有改动。已下载的 ${progress.downloaded} 张保留在暂存目录，` +
+            "下次同步时不会重复下载。";
+          warn = true;
+        } else {
+          text = progress.failed
+            ? `同步未完成：${progress.total} 张图片中有 ${progress.failed} 张下载失败，` +
+              `本地图片没有改动。${mismatchNote}` +
+              "请检查网络和插件设置中的「图片服务器基础 URL」后重试；" +
+              "已下载的图片保留在暂存目录，不会重复下载。"
+            : "同步未完成，本地图片可能只改动了一部分，详细原因见 AstrBot 日志。";
+          warn = true;
+        }
+        show(
+          h("p", { class: warn ? "notice warn" : "notice" }, text),
+          progress.failed && progress.failed_names && progress.failed_names.length
+            ? nameList(`下载失败的图片（${progress.failed} 张）`, {
+                count: progress.failed,
+                items: progress.failed_names,
+              })
+            : null,
+          actions(button("关闭", () => close(true), "primary")),
+        );
+      }
+
+      async function poll() {
+        if (!open) return;
+        let progress;
+        try {
+          progress = await bridge.apiGet("sync/progress");
+        } catch (error) {
+          if (open) fail(error);
+          return;
+        }
+        if (!open) return;
+        showProgress(progress);
+        if (progress.state === "running") timer = setTimeout(poll, SYNC_POLL_MS);
+      }
+
+      async function stop() {
+        clearTimeout(timer);
+        stopRequested = true;
+        try {
+          showProgress(await bridge.apiPost("sync/cancel", {}));
+        } catch (error) {
+          fail(error);
+        }
+      }
+
+      // ---- 第二步：方案 ----
+      function showPlan(plan) {
+        const deletes = new Set(); // 「本地独有」里勾选了要删除的
+        const replaces = new Set(); // 「同名但大小不同」里勾选了要用图床的图片覆盖的
+        const start = button("", begin, "danger solid");
+        // 要删除或覆盖本地图片时才显示的提醒
+        const warning = h("p", { class: "notice warn" });
+        // 今天被群成员抽到、这次会被删除的图片
+        const inUse = plan.in_use || { removed: [], extra: [] };
+        const syncStart = () => {
+          const downloadCount = plan.download.count;
+          const updateCount = plan.update.count + replaces.size;
+          const deleteCount = plan.removed.count + deletes.size;
+          const usedCount =
+            inUse.removed.length + inUse.extra.filter((name) => deletes.has(name)).length;
+          const parts = [
+            downloadCount ? `下载 ${downloadCount} 张` : "",
+            updateCount ? `更新 ${updateCount} 张` : "",
+            deleteCount ? `删除 ${deleteCount} 张` : "",
+          ].filter(Boolean);
+          start.disabled = !parts.length;
+          start.textContent = parts.length
+            ? `开始同步（${parts.join("，")}）`
+            : "没有需要同步的内容";
+          warning.hidden = !updateCount && !deleteCount;
+          warning.textContent =
+            [
+              updateCount ? "更新会用图床的图片直接覆盖本地的同名图片" : "",
+              deleteCount ? "删除会将图片从磁盘上直接删除" : "",
+            ]
+              .filter(Boolean)
+              .join("，") +
+            "，无法恢复。" +
+            (deleteCount
+              ? "图床已删除的图片无法重新下载；图鉴中已解锁的记录不受影响，" +
+                "可在「群数据 → 清理图鉴」中另行处理。"
+              : "") +
+            (usedCount
+              ? `将删除的图片中有 ${usedCount} 张当天已被群成员抽到，` +
+                "删除后当天查老婆时只发送文字，不带图片。"
+              : "");
+        };
+
+        async function begin() {
+          start.disabled = true;
+          try {
+            const progress = await bridge.apiPost("sync/start", {
+              token: plan.token,
+              extras: [...deletes],
+              replaces: [...replaces],
+            });
+            showProgress(progress);
+            timer = setTimeout(poll, SYNC_POLL_MS);
+          } catch (error) {
+            fail(error);
+          }
+        }
+
+        /** 要逐张勾选的清单：默认都不勾选，勾选的文件名放进 picked */
+        function pickList(title, hint, group, picked, restNote) {
+          if (!group.count) return null;
+          const boxes = group.items.map((name) => {
+            const input = h("input", { type: "checkbox" });
+            input.addEventListener("change", () => {
+              if (input.checked) picked.add(name);
+              else picked.delete(name);
+              syncStart();
+            });
+            return { name, input };
+          });
+          const setAll = (checked) => {
+            for (const box of boxes) {
+              box.input.checked = checked;
+              if (checked) picked.add(box.name);
+              else picked.delete(box.name);
+            }
+            syncStart();
+          };
+          const rest = group.count - group.items.length;
+          return h(
+            "details",
+            { class: "texts", open: plan.first },
+            h("summary", null, title),
+            h("p", { class: "hint" }, hint),
+            h(
+              "div",
+              { class: "row" },
+              button("全选", () => setAll(true), "small"),
+              button("全不选", () => setAll(false), "small"),
+            ),
+            h(
+              "ul",
+              { class: "changes checks" },
+              boxes.map((box) => h("li", null, h("label", null, box.input, " ", box.name))),
+            ),
+            rest > 0 ? h("p", { class: "hint" }, `另有 ${rest} 张未在此处列出，${restNote}`) : null,
+          );
+        }
+
+        // 同名、大小不同，但无法确定来自图床的图片：默认保留，勾选的才会被覆盖
+        const differBlock = pickList(
+          `同名但大小不同的图片 ${plan.differ.count} 张（默认保留）`,
+          plan.first
+            ? "这些图片与图床中的同名图片大小不同。这是第一次同步，无法判断它们是图床已替换的旧图片，" +
+                "还是自行添加的图片，因此默认保留；勾选的图片会被图床的图片覆盖。"
+            : "这些图片与图床中的同名图片大小不同，且不是此前从图床同步来的，同步不会改动它们；" +
+                "勾选的图片会被图床的图片覆盖。",
+          plan.differ,
+          replaces,
+          "它们会被保留。",
+        );
+        // 本地有、图床没有的图片：默认保留，勾选的才会删除
+        const extraBlock = pickList(
+          `本地独有的图片 ${plan.extra.count} 张（默认保留）`,
+          plan.first
+            ? "这些图片不在图床列表中。这是第一次同步，无法判断它们是图床已删除的旧图片，" +
+                "还是自行添加的图片，因此默认保留；勾选的图片会被一并删除。"
+            : "这些图片不在图床列表中，也不是此前从图床同步来的，同步不会改动它们；" +
+                "勾选的图片会被一并删除。",
+          plan.extra,
+          deletes,
+          "它们会被保留。",
+        );
+
+        syncStart();
+        show(
+          h(
+            "p",
+            null,
+            `图床列表共 ${plan.remote_images} 张图片，本地共 ${plan.local_images} 张，` +
+              `其中 ${plan.matched} 张两边一致。`,
+          ),
+          plan.sizes
+            ? null
+            : h(
+                "p",
+                { class: "notice" },
+                "图床未提供图片大小清单（sizes.txt），本次仅按文件名对照，" +
+                  "无法发现内容已被替换的同名图片。",
+              ),
+          plan.state === "synced"
+            ? h(
+                "p",
+                { class: "notice" },
+                "本地图片已与图床一致，没有需要下载、更新或删除的图片。",
+              )
+            : null,
+          plan.download.count
+            ? nameList(`将下载图床新增的图片 ${plan.download.count} 张`, plan.download)
+            : null,
+          plan.update.count
+            ? nameList(
+                `将更新图床已替换的图片 ${plan.update.count} 张（同名、大小不同）`,
+                plan.update,
+                true,
+              )
+            : null,
+          plan.removed.count
+            ? nameList(
+                `将删除图床已删除的图片 ${plan.removed.count} 张`,
+                plan.removed,
+                true,
+              )
+            : null,
+          differBlock,
+          extraBlock,
+          plan.skipped
+            ? h(
+                "p",
+                { class: "hint" },
+                `图床列表中有 ${plan.skipped} 个文件名无法用于本地保存（含不允许的字符或重名），已跳过。`,
+              )
+            : null,
+          plan.many_removed
+            ? h(
+                "p",
+                { class: "notice warn" },
+                "此前从图床同步的图片中有较多不在这次的图床列表中，可能是图床列表不完整。" +
+                  "请先确认插件设置中的「图片列表 URL」没有配置错误。",
+              )
+            : null,
+          !plan.local_images && plan.download.count
+            ? h(
+                "p",
+                { class: "notice warn" },
+                "本地目前没有图片。同步完成后，抽老婆将改为仅使用本地图片。",
+              )
+            : null,
+          warning,
+          actions(button("取消", () => close()), start),
+        );
+      }
+
+      // ---- 第一步 ----
+      if (resume) {
+        poll();
+      } else {
+        bridge
+          .apiPost("sync/preview", {})
+          .then((plan) => open && showPlan(plan))
+          .catch((error) => open && fail(error));
+      }
+      return [h("h2", null, "与图床同步"), body];
+    },
+    { wide: true },
+  ).then(async () => {
+    open = false;
+    clearTimeout(timer);
+    // 同步可能替换了本地图片的内容：页面里留着的缩略图不能再用
+    thumbCache.clear();
+    thumbTried.clear();
+    // 同步可能改动了本地图片，也可能还在后台进行：重新获取本地图片页的内容
+    await afterLocalChange();
+  });
+}
+
+// ---------- 外观 ----------
+// 日间 / 夜间由右上角的按钮切换，不是插件配置项。没有手动切换过时跟随 WebUI 的亮暗主题。
+// 记在服务器上的值：auto=跟随 WebUI，light / dark=固定为日间 / 夜间。
+
+/** WebUI 现在是亮色还是暗色；AstrBot 没有告知时看它写在 <html> 上的 data-theme */
+function webuiSkin() {
+  const context = bridge && bridge.getContext ? bridge.getContext() : null;
+  if (context && typeof context.isDark === "boolean") return context.isDark ? "dark" : "light";
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+}
+
+/** 面板现在显示的是日间还是夜间 */
+function currentSkin() {
+  return state.theme === "light" || state.theme === "dark" ? state.theme : webuiSkin();
+}
+
+/** 给 <html> 写上 data-skin，样式表据此选用日间或夜间的配色 */
+function applyTheme() {
+  document.documentElement.dataset.skin = currentSkin();
+}
+
+/** 右上角的日间 / 夜间切换按钮：显示的是点了之后会换成的那一种 */
+function themeButton() {
+  const target = currentSkin() === "dark" ? "light" : "dark";
+  const label = target === "dark" ? "夜间" : "日间";
+  return h(
+    "button",
+    {
+      class: "btn theme",
+      type: "button",
+      title: `切换到${label}外观`,
+      "aria-label": `切换到${label}外观`,
+      onclick: () => setSkin(target),
+    },
+    h("i", { class: target === "dark" ? "ico moon" : "ico sun", "aria-hidden": "true" }),
+    label,
+  );
+}
+
+/** 切换日间 / 夜间：立即生效，并记到服务器上，下次打开仍然是它 */
+async function setSkin(skin) {
+  // 换成的正好是 WebUI 现在的主题时，恢复为跟随 WebUI
+  state.theme = skin === webuiSkin() ? "auto" : skin;
+  applyTheme();
+  render();
+  try {
+    await bridge.apiPost("theme", { theme: state.theme });
+  } catch (error) {
+    toast(`外观已切换，但未能保存，刷新页面后会恢复：${errorText(error)}`, true);
+  }
+}
+
+// ---------- 设置 ----------
+// 设置页按后端给的配置定义生成，修改的是插件配置本身。输入时只更新草稿，不重画页面
+// （重画会让输入框失去焦点）；未保存的修改数显示在页面底部的操作条中。
+
+let settingsSeq = 0;
+let settingsDockEl = null;
+let settingsCountEl = null;
+
+async function loadSettings() {
+  const seq = ++settingsSeq;
+  try {
+    const data = await bridge.apiGet("settings");
+    if (seq !== settingsSeq) return;
+    state.settings = data;
+    state.settingsFailed = "";
+  } catch (error) {
+    if (seq !== settingsSeq) return;
+    state.settingsFailed = errorText(error);
+  }
+  render();
+}
+
+function settingValue(key) {
+  return key in state.draft ? state.draft[key] : state.settings.values[key];
+}
+
+/** 记下一项修改；改回了原来的值就不算修改 */
+function setDraft(key, value) {
+  if (JSON.stringify(value) === JSON.stringify(state.settings.values[key])) {
+    delete state.draft[key];
+  } else {
+    state.draft[key] = value;
+  }
+  syncSettingsDock();
+}
+
+/** 记下一条文案的修改（文案按组保存，只提交改过的几条） */
+function setDraftText(key, sub, value) {
+  const group = { ...(state.draft[key] || {}) };
+  if (value === state.settings.values[key][sub]) delete group[sub];
+  else group[sub] = value;
+  if (Object.keys(group).length) state.draft[key] = group;
+  else delete state.draft[key];
+  syncSettingsDock();
+}
+
+function draftCount() {
+  const schema = state.settings ? state.settings.schema : {};
+  let count = state.invalid.size;
+  for (const [key, value] of Object.entries(state.draft)) {
+    const isTexts = schema[key] && schema[key].type === "object";
+    count += isTexts ? Object.keys(value).length : 1;
+  }
+  return count;
+}
+
+/** 有未保存的修改时，页面底部的操作条 */
+function settingsDock() {
+  if (state.tab !== "settings" || !state.settings) {
+    settingsDockEl = null;
+    return null;
+  }
+  settingsCountEl = h("b", null, "0");
+  settingsDockEl = h(
+    "div",
+    { class: "dock", role: "region", "aria-label": "未保存的修改" },
+    h("span", null, "有 ", settingsCountEl, " 项修改尚未保存"),
+    button("放弃修改", discardSettings, "small"),
+    button("保存", saveSettings, "small primary"),
+  );
+  syncSettingsDock();
+  return settingsDockEl;
+}
+
+function syncSettingsDock() {
+  if (!settingsDockEl) return;
+  const count = draftCount();
+  settingsDockEl.hidden = !count;
+  settingsCountEl.textContent = String(count);
+}
+
+function discardSettings() {
+  state.draft = {};
+  state.invalid.clear();
+  render();
+}
+
+async function saveSettings() {
+  if (state.busy) return;
+  if (state.invalid.size) {
+    const [key] = state.invalid;
+    toast(`「${state.settings.schema[key].description || key}」需要填写数字`, true);
+    return;
+  }
+  if (!Object.keys(state.draft).length) return;
+  state.busy = true;
+  try {
+    state.settings = await bridge.apiPost("settings/save", { values: state.draft });
+    state.draft = {};
+    toast("设置已保存并生效");
+  } catch (error) {
+    toast(errorText(error), true);
+    return;
+  } finally {
+    state.busy = false;
+  }
+  // 每日次数上限等会显示在其他页面，一并重新获取
+  await loadOverview();
+}
+
+/** 一个配置项的输入控件，按配置定义里的类型选择 */
+function settingControl(key, spec) {
+  const value = settingValue(key);
+  const name = spec.description || key;
+  const options = spec.options;
+  const labelOf = (option, index) => (spec.labels || [])[index] || option;
+
+  if (spec.type === "bool") {
+    const input = h("input", { type: "checkbox", checked: value === true, "aria-label": name });
+    input.addEventListener("change", () => setDraft(key, Boolean(input.checked)));
+    return h("label", { class: "switch" }, input, h("span"));
+  }
+  if (spec.type === "string" && options) {
+    const select = h(
+      "select",
+      { "aria-label": name },
+      options.map((option, index) =>
+        h("option", { value: option, selected: option === value }, labelOf(option, index)),
+      ),
+    );
+    select.addEventListener("change", () => setDraft(key, select.value));
+    return select;
+  }
+  if (spec.type === "list" && options) {
+    const picked = new Set(value);
+    return options.map((option, index) => {
+      const input = h("input", { type: "checkbox", checked: picked.has(option) });
+      const chip = h(
+        "label",
+        { class: picked.has(option) ? "pick-chip on" : "pick-chip" },
+        input,
+        labelOf(option, index),
+      );
+      input.addEventListener("change", () => {
+        if (input.checked) {
+          picked.add(option);
+          chip.classList.add("on");
+        } else {
+          picked.delete(option);
+          chip.classList.remove("on");
+        }
+        setDraft(
+          key,
+          options.filter((item) => picked.has(item)),
+        );
+      });
+      return chip;
+    });
+  }
+  if (spec.type === "list") {
+    const area = h(
+      "textarea",
+      { rows: 4, placeholder: "每行填写一个", "aria-label": name },
+      value.join("\n"),
+    );
+    area.addEventListener("input", () =>
+      setDraft(
+        key,
+        area.value
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean),
+      ),
+    );
+    return area;
+  }
+  if (spec.type === "int" || spec.type === "float") {
+    const [min, max] = state.settings.ranges[key] || [];
+    const input = h("input", {
+      type: "number",
+      value: String(value),
+      min,
+      max,
+      step: spec.type === "int" ? 1 : 0.01,
+      "aria-label": name,
+    });
+    input.addEventListener("input", () => {
+      const raw = input.value.trim();
+      const number = Number(raw);
+      if (raw === "" || !Number.isFinite(number)) {
+        state.invalid.add(key);
+        input.classList.add("invalid");
+        delete state.draft[key];
+        syncSettingsDock();
+        return;
+      }
+      state.invalid.delete(key);
+      input.classList.remove("invalid");
+      setDraft(key, number);
+    });
+    return input;
+  }
+  const input = h("input", {
+    type: "text",
+    value,
+    placeholder: spec.default || "",
+    maxlength: 1000,
+    "aria-label": name,
+  });
+  input.addEventListener("input", () => setDraft(key, input.value.trim()));
+  return input;
+}
+
+function settingRow(spec, fallbackName, control, wide) {
+  return h(
+    "div",
+    { class: wide ? "setting wide" : "setting" },
+    h(
+      "div",
+      null,
+      h("div", { class: "label" }, spec.description || fallbackName),
+      spec.hint ? h("div", { class: "help" }, spec.hint) : null,
+    ),
+    h("div", { class: "control" }, control),
+  );
+}
+
+/** 一组文案（回复文案、提示文案）：条目较多，默认收起 */
+function textsBlock(key, spec) {
+  const items = Object.entries(spec.items || {});
+  const details = h(
+    "details",
+    { class: "texts", open: state.textsOpen.has(key) },
+    h("summary", null, `共 ${items.length} 条文案，点击展开或收起`),
+    items.map(([sub, child]) => {
+      const drafted = state.draft[key] && sub in state.draft[key];
+      const input = h("input", {
+        type: "text",
+        class: "grow",
+        value: drafted ? state.draft[key][sub] : state.settings.values[key][sub],
+        placeholder: child.default || "",
+        maxlength: 1000,
+        "aria-label": child.description || sub,
+      });
+      input.addEventListener("input", () => setDraftText(key, sub, input.value));
+      return settingRow(child, sub, input, true);
+    }),
+  );
+  details.addEventListener("toggle", () => {
+    if (details.open) state.textsOpen.add(key);
+    else state.textsOpen.delete(key);
+  });
+  return [spec.hint ? h("p", { class: "hint" }, spec.hint) : null, details];
+}
+
+function settingsView() {
+  const settings = state.settings;
+  if (!settings) {
+    return h(
+      "div",
+      { class: "empty" },
+      state.settingsFailed
+        ? `设置获取失败：${state.settingsFailed}。请点击右上角的「刷新」重试。`
+        : "加载中…",
+    );
+  }
+  return h(
+    "div",
+    null,
+    h(
+      "p",
+      { class: "notice" },
+      "此处修改的是插件配置本身，与 AstrBot 插件配置页中的内容相同。保存后立即生效，无需重载插件。",
+    ),
+    settings.groups.map((group) =>
+      h(
+        "div",
+        { class: "panel" },
+        secTitle(group.title),
+        group.keys.map((key) => {
+          const spec = settings.schema[key];
+          if (!spec) return null;
+          if (spec.type === "object") return textsBlock(key, spec);
+          // 多选、多行和较长的文字：输入控件单独占一行
+          const wide = spec.type === "list" || (spec.type === "string" && !spec.options);
+          return settingRow(spec, key, settingControl(key, spec), wide);
+        }),
+      ),
+    ),
+  );
+}
+
 // ==================== 启动 ====================
 
 async function start() {
@@ -1571,6 +2454,14 @@ async function start() {
     return;
   }
   await bridge.ready();
+  applyTheme();
+  // WebUI 切换亮暗主题时，跟随 WebUI 的面板跟着切换，右上角的按钮也要跟着变
+  if (bridge.onContext) {
+    bridge.onContext(() => {
+      applyTheme();
+      render();
+    });
+  }
   await loadOverview();
 }
 

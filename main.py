@@ -4,6 +4,8 @@ import os
 import random
 import re
 import time
+from datetime import datetime, timedelta
+from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -23,17 +25,21 @@ except ImportError:
 from .panel import (
     MAX_DELETE,
     MAX_UPLOAD_BYTES,
+    PANEL_THEMES,
     PanelError,
+    check_settings,
     cleanup_report,
     cleanup_token,
     find_same_name,
     group_detail,
     group_summary,
     list_group_ids,
+    load_settings_schema,
     local_image_name,
     local_page,
     member_gallery,
     pool_page,
+    settings_payload,
     sniff_image_ext,
 )
 from .render import (
@@ -62,6 +68,7 @@ from .storage import (
     format_wife,
     get_today,
     has_today_wife,
+    is_group_file_id,
     is_image_name,
     load_json,
     migrate_wife_data,
@@ -77,6 +84,16 @@ from .storage import (
     streak_count,
     unlock_stamp,
     wife_key,
+)
+from .sync import (
+    SIZES_FILE,
+    GallerySync,
+    base_name,
+    name_key,
+    parse_sizes,
+    plan_sync,
+    plan_token,
+    sync_report,
 )
 from .texts import fill_text, load_texts, split_at
 from .views import (
@@ -118,6 +135,17 @@ CLASH_MAX_NAMES = 5
 CLEANUP_EXAMPLES = 5
 # 清理图鉴的预览在这么多秒内有效：「清理图鉴 确认」只执行这段时间里预览过的方案
 CLEANUP_CONFIRM_SECONDS = 600
+# 与图床同步的预览在这么多秒内有效，过后要重新预览
+SYNC_PREVIEW_SECONDS = 600
+# 本地图库的文件名列表最多留用这么多秒，见 _local_images
+LOCAL_LIST_MAX_AGE = 60
+# 平台适配器的名字（event.get_platform_name()），各平台的差别见「平台差异」一段
+PLATFORM_ONEBOT = "aiocqhttp"
+PLATFORMS_QQ_OFFICIAL = ("qq_official", "qq_official_webhook")
+# QQ 官方机器人消息文字里的 @ 标记：<qqbot-at-user id="成员ID" />、<@成员ID>、<@!成员ID>
+MENTION_MARKUP = re.compile(r'<qqbot-at-user\s+id="([^"<>]+)"\s*/>|<@!?([^<>\s]+)>')
+# QQ 官方机器人的群里，一次最长禁言 30 天
+QQ_GROUP_MAX_MUTE = 30 * 24 * 3600
 # 图片列表缓存的有效期（秒），过期后下次抽老婆时在后台重新获取
 LIST_CACHE_SECONDS = 3600
 # 后台刷新图片列表的最短间隔（秒）：图床连不上时，不让每一次抽老婆都去连一遍
@@ -158,6 +186,13 @@ def web_api(handler):
     async def wrapper(self, *_args, **_kwargs):
         # 这些接口的路由里没有动态片段，AstrBot 传来的额外参数用不上
         try:
+            if self._closed:
+                # AstrBot 停用、卸载插件时不会收回已注册的接口，它们仍然指向这个已经
+                # 停下来的实例：不再读写数据，也不再发起后台任务
+                return error_response(
+                    "插件已停用或正在重载，请稍后刷新页面", status_code=503
+                )
+            await self._ensure_ready()
             return await handler(self)
         except PanelError as exc:
             return error_response(str(exc), status_code=exc.status)
@@ -185,25 +220,52 @@ class WifePlugin(Star):
         self.config = config
         self._init_config()
         self._init_commands()
-        self._init_storage()
+        # 这里只做赋值，不读写文件：数据目录和各份数据在 initialize() 里准备（见
+        # _ensure_ready）。AstrBot 在这里遇到 TypeError 会换一种方式重试，真正的
+        # 出错原因就看不到了；放到 initialize() 里出错则会如实报告为加载失败。
+        self._ready = False
+        self._ready_lock = asyncio.Lock()
+        # terminate() 之后为 True：面板接口不再处理请求（见 web_api）
+        self._closed = False
         # {群: (预览过的清理方案, 预览的时间)}，见 clean_gallery
         self._cleanup_previews = {}
         self._daily_cleanup_task = None
         # 正在刷新图片列表的任务，以及最近一次开始刷新的时间（time.monotonic）
         self._list_refresh_task = None
         self._list_tried_at = None
+        # 正在获取图床大小清单的任务，见 _refresh_wife_list
+        self._sizes_task = None
+        # 本地图库的文件名列表、已保存的图床列表，各自按修改时间缓存
+        self._local_cache = None
+        self._remote_cache = None
+        # 最近一次同步预览用的图床列表、大小清单及预览的时间，见 web_sync_start
+        self._sync_preview = None
         # 保护本地图库目录：WebUI 面板上传、改名、删除图片时，先看有没有重名再动文件
         self._local_lock = asyncio.Lock()
         self._register_web_apis()
 
     async def initialize(self):
-        """插件加载完成后启动每天零点的清理任务
+        """插件加载完成后准备数据，并启动每天零点的清理任务
 
         放在这里而不是 __init__：加载流程在实例化之后还有别的步骤，
         中途失败的话，__init__ 里启动的任务没有人来取消。
         """
+        await self._ensure_ready()
         if self._daily_cleanup_task is None or self._daily_cleanup_task.done():
             self._daily_cleanup_task = asyncio.create_task(self._daily_cleanup_loop())
+
+    async def _ensure_ready(self):
+        """准备好数据目录并读入数据，只做一次
+
+        正常由 initialize() 调用。处理指令和面板请求之前也会先调用它：
+        实例化之后、initialize() 完成之前到达的消息不会因为数据还没读入而出错。
+        """
+        if self._ready:
+            return
+        async with self._ready_lock:
+            if not self._ready:
+                await asyncio.to_thread(self._init_storage)
+                self._ready = True
 
     def _init_config(self):
         """初始化配置参数（带默认值兜底，避免配置缺项导致加载失败）"""
@@ -355,7 +417,7 @@ class WifePlugin(Star):
         self._command_names = sorted(self.commands, key=len, reverse=True)
 
     def _init_storage(self):
-        """初始化数据目录并加载持久化数据"""
+        """初始化数据目录并加载持久化数据；同步读写文件，由 _ensure_ready 放到线程里执行"""
         plugin_dir = StarTools.get_data_dir("astrbot_plugin_animewifex")
         self.config_dir = os.path.join(plugin_dir, "config")
         self.img_dir = os.path.join(plugin_dir, "img", "wife")
@@ -368,11 +430,28 @@ class WifePlugin(Star):
         self.thumbs = ThumbnailStore(os.path.join(plugin_dir, "thumb"))
         # 以「本地文件」方式发送时存放成品卡片的目录，里面的图片过几分钟会自动清理
         self.card_dir = os.path.join(plugin_dir, "card")
+        # 本地图片与图床的同步：下载的图片先放暂存目录，同步记录放在 img 目录下
+        # （不放 config 目录：那里的 json 文件都被当作各个群的数据）
+        self.sync = GallerySync(
+            self.img_dir,
+            os.path.join(plugin_dir, "img", "sync_tmp"),
+            os.path.join(plugin_dir, "img", "sync_state.json"),
+            self.tz,
+        )
+        # WebUI 面板的外观。它不是插件配置项，由面板右上角的按钮切换，记在这个文件里
+        self.panel_file = os.path.join(plugin_dir, "panel.json")
+        theme = load_json(self.panel_file).get("theme")
+        self.panel_theme = theme if theme in PANEL_THEMES else PANEL_THEMES[0]
 
         self.records_file = os.path.join(self.config_dir, "records.json")
         self.swap_requests_file = os.path.join(self.config_dir, "swap_requests.json")
         self.ntr_status_file = os.path.join(self.config_dir, "ntr_status.json")
         self.wife_list_cache_file = os.path.join(self.config_dir, "wife_list_cache.txt")
+        # 图床大小清单的缓存，和图片列表的缓存放在一起
+        self.wife_sizes_cache_file = os.path.join(
+            self.config_dir, "wife_sizes_cache.txt"
+        )
+        self._load_cached_sizes()
 
         # 群组级状态锁：保护该群的配置、各类次数记录与交换请求
         self.group_locks = {}
@@ -593,23 +672,75 @@ class WifePlugin(Star):
             notes.append(clash)
         return notes
 
+    # ==================== 平台差异 ====================
+    # 各平台适配器给出的消息不完全一样，差别都收在这一段里，指令的处理不用关心是哪个平台：
+    #   aiocqhttp     用户 ID 是 QQ 号；@ 是 At(qq=QQ号)，message_str 里带「@昵称(QQ号)」
+    #   qq_official   用户 ID、群 ID 都是一长串字母数字，昵称可能为空；@ 是 At(qq=成员ID)，
+    #                 旧版适配器不解析 @ 别人，标记留在 message_str 里
+
+    @staticmethod
+    def _platform(event: AstrMessageEvent) -> str:
+        """消息来自哪种平台适配器（aiocqhttp、qq_official …），取不到时为空字符串"""
+        get = getattr(event, "get_platform_name", None)
+        try:
+            return str(get() or "") if callable(get) else ""
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _gid(event: AstrMessageEvent) -> str:
+        """这条消息所在的群，各群的数据都按它存放"""
+        return str(event.message_obj.group_id)
+
+    @staticmethod
+    def _nick(event: AstrMessageEvent) -> str:
+        """发送者的昵称；平台没有给出时用「群友 + 用户 ID 末四位」
+
+        QQ 官方机器人的群消息里可能没有昵称。按昵称指定对象（「牛老婆 昵称」）靠的是
+        记下来的昵称，所以每个人都要有一个能互相区分的名字。
+        """
+        name = str(event.get_sender_name() or "").strip()
+        if not name:
+            uid = str(event.get_sender_id())
+            name = f"群友{uid[-4:]}" if uid else "神秘群友"
+        return name
+
+    def _neutral(self, event: AstrMessageEvent, result):
+        """让回复里的文字按纯文本发送
+
+        QQ 官方机器人的适配器默认把文字当 Markdown 发，机器人没有 Markdown 权限时要失败、
+        重试之后才退回纯文本。插件的回复都是纯文本，直接声明不用 Markdown。
+        """
+        if self._platform(event) in PLATFORMS_QQ_OFFICIAL:
+            use_markdown = getattr(result, "use_markdown", None)
+            if callable(use_markdown):
+                use_markdown(False)
+        return result
+
     # ==================== 目标解析 ====================
 
     def parse_at_target(self, event: AstrMessageEvent) -> str | None:
-        """解析消息中的@目标用户
+        """解析消息中 @ 的目标用户，返回第一个有效目标的用户 ID；没有 @ 别人时返回 None
 
-        跳过指向机器人自身的 At 和「@全体成员」，返回第一个有效的目标用户 QQ 号；
-        未找到时返回 None。不排除「@全体成员」的话，回复里 @目标 时机器人会跟着 @全体。
+        跳过指向机器人自身的 @ 和「@全体成员」：不排除后者的话，回复里 @目标 时
+        机器人会跟着 @全体。@ 带的标识在 aiocqhttp 是 QQ 号，在 QQ 官方机器人是成员 ID。
         """
         if not event.message_obj or not hasattr(event.message_obj, "message"):
             return None
         self_id = str(event.get_self_id())
+        skip = {"", "all", "everyone", self_id.lower()}
         for comp in event.message_obj.message:
             if not isinstance(comp, At):
                 continue
             qq = str(comp.qq).strip()
-            if qq and qq.lower() != "all" and qq != self_id:
+            if qq.lower() not in skip:
                 return qq
+        if self._platform(event) in PLATFORMS_QQ_OFFICIAL:
+            # 旧版适配器不把 @ 别人解析成组件，标记留在文字里
+            for match in MENTION_MARKUP.finditer(event.message_str or ""):
+                qq = match.group(1) or match.group(2)
+                if qq.lower() not in skip:
+                    return qq
         return None
 
     def parse_target(self, event: AstrMessageEvent, command: str) -> str | None:
@@ -621,7 +752,7 @@ class WifePlugin(Star):
         name = self._command_arg(event, command)
         if not name:
             return None
-        cfg = self.load_group_config(str(event.message_obj.group_id))
+        cfg = self.load_group_config(self._gid(event))
         # 先按原样找，找不到再去掉末尾的标点找一次（「查老婆 小明！」）
         for candidate in dict.fromkeys((name, name.rstrip(TRAILING_PUNCT))):
             if not candidate:
@@ -631,18 +762,20 @@ class WifePlugin(Star):
                     return uid
         return None
 
-    @staticmethod
-    def _clean_text(event: AstrMessageEvent) -> str:
+    def _clean_text(self, event: AstrMessageEvent) -> str:
         """消息文字去掉 @ 产生的文本后的内容
 
-        aiocqhttp 会把「@昵称(QQ号)」拼进 message_str，位置跟着 @ 在消息里的位置走；
-        去掉之后「@小红 查老婆」和「查老婆 @小红」都能认出指令，其中的数字也不会被当作参数。
+        @ 会留在 message_str 里，位置跟着 @ 在消息里的位置走：aiocqhttp 是「@昵称(QQ号)」，
+        QQ 官方机器人是 <@成员ID> 这样的标记。去掉之后「@小红 查老婆」和「查老婆 @小红」
+        都能认出指令，其中的数字也不会被当作参数。
         """
         text = event.message_str or ""
         for comp in getattr(event.message_obj, "message", None) or []:
             if isinstance(comp, At):
                 name = getattr(comp, "name", "") or ""
                 text = text.replace(f"@{name}({comp.qq})", " ")
+        if self._platform(event) in PLATFORMS_QQ_OFFICIAL:
+            text = MENTION_MARKUP.sub(" ", text)
         return text.strip()
 
     def _command_arg(self, event: AstrMessageEvent, command: str) -> str:
@@ -700,6 +833,9 @@ class WifePlugin(Star):
             return
         if not event.message_obj or not hasattr(event.message_obj, "group_id"):
             return
+        # 各群的数据按群标识存成文件；不能安全地当文件名用的群标识不处理
+        if not is_group_file_id(self._gid(event)):
+            return
 
         if self.need_prefix and not event.is_at_or_wake_command:
             return
@@ -707,20 +843,21 @@ class WifePlugin(Star):
         cmd = self._match_command(self._clean_text(event))
         if not cmd:
             return
+        await self._ensure_ready()
         try:
             async for res in self.commands[cmd](event):
-                yield res
+                yield self._neutral(event, res)
         except DataUnreadable:
             # 各条指令都是先读数据、再改动和回复，读不出来时什么都还没做；原因已记进日志
-            yield event.plain_result(self._say("data_busy"))
+            yield self._neutral(event, event.plain_result(self._say("data_busy")))
 
     # ==================== 抽老婆与查询 ====================
 
     async def animewife(self, event: AstrMessageEvent):
         """抽老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
-        nick = event.get_sender_name()
+        nick = self._nick(event)
         today = get_today(self.tz)
 
         # 图片列表在加锁之前取：需要等网络时，不让本群的其他指令跟着排队
@@ -747,7 +884,7 @@ class WifePlugin(Star):
 
     async def search_wife(self, event: AstrMessageEvent):
         """查老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         tid = self.parse_target(event, "查老婆")
         if not tid:
             name = self._command_arg(event, "查老婆").rstrip(TRAILING_PUNCT)
@@ -769,6 +906,41 @@ class WifePlugin(Star):
         text = self._say("query", 昵称=owner, **self._wife_values(img))
         yield self._plain(event.chain_result(self._build_chain(text, img)))
 
+    def _local_images(self) -> list[str]:
+        """本地图库里的图片文件名；目录没有变动时用上一次的结果，不重新读目录
+
+        抽老婆、图鉴和面板都要用这份列表，与图床同步之后本地可能有几千张图片。
+        目录里增删、改名文件都会改变目录的修改时间。读目录时距目录上次变动不到两秒的，
+        这一次的结果不留用：文件系统的时间精度不够时，紧接着发生的变化可能看不出来。
+        插件自己改动图库（面板上传、改名、删除，与图床同步）之后也会重新读。
+        另外每隔 LOCAL_LIST_MAX_AGE 秒至少重新读一次：个别文件系统（如部分网络盘）
+        增删文件后不更新目录的修改时间，不能让列表一直停在旧的样子。
+        目录读不了时返回空列表。不要修改返回的列表。
+        """
+        try:
+            mtime = os.stat(self.img_dir).st_mtime_ns
+        except OSError:
+            return []
+        stamp = (mtime, self.sync.changes)
+        cached = self._local_cache
+        now = time.time_ns()
+        if (
+            cached
+            and cached[0] == stamp
+            and cached[1] - mtime > 2_000_000_000
+            and 0 <= now - cached[1] < LOCAL_LIST_MAX_AGE * 1_000_000_000
+        ):
+            return cached[2]
+        try:
+            with os.scandir(self.img_dir) as entries:
+                names = [
+                    e.name for e in entries if e.is_file() and is_image_name(e.name)
+                ]
+        except OSError:
+            return []
+        self._local_cache = (stamp, now, names)
+        return names
+
     def _read_wife_pool(self) -> tuple[list[str], bool]:
         """读出手上现有的图片标识列表，返回 (列表, 是否该刷新了)；不联网
 
@@ -776,15 +948,9 @@ class WifePlugin(Star):
         缓存超过有效期或还没有缓存时该刷新了。
         不像图片文件名的条目不会进入图片池，见 is_image_name。
         """
-        try:
-            with os.scandir(self.img_dir) as entries:
-                local_imgs = [
-                    e.name for e in entries if e.is_file() and is_image_name(e.name)
-                ]
-            if local_imgs:
-                return local_imgs, False
-        except OSError:
-            pass
+        local_imgs = self._local_images()
+        if local_imgs:
+            return list(local_imgs), False
 
         cached_lines = []
         cache_expired = True
@@ -843,7 +1009,11 @@ class WifePlugin(Star):
         return task
 
     async def _refresh_wife_list(self) -> list[str]:
-        """下载图片列表并写进缓存，返回新列表；没取到时返回空列表，缓存保持原样"""
+        """下载图片列表并写进缓存，返回新列表；没取到时返回空列表，缓存保持原样
+
+        取到列表之后另起一个任务去取图床的大小清单（见 _refresh_image_sizes），
+        不在这里等它：等列表的一方（比如第一次抽老婆）不用为它多等。
+        """
         lines = await self._download_image_list()
         if lines:
             # 缓存写入失败不影响本次结果
@@ -851,7 +1021,40 @@ class WifePlugin(Star):
                 save_text(self.wife_list_cache_file, "\n".join(lines))
             except OSError:
                 pass
+            self._remote_cache = None
+            old = self._sizes_task
+            if old is not None and not old.done():
+                old.cancel()
+            self._sizes_task = asyncio.create_task(self._refresh_image_sizes(lines))
         return lines
+
+    async def _refresh_image_sizes(self, lines: list[str]) -> dict[str, int]:
+        """取回图床的大小清单并记下来，返回 {图片标识: 字节数}；图床没有提供时为空
+
+        大小清单有两个用处：与图床同步时认出内容被替换的同名图片；
+        给图床图片的缩略图缓存当版本标记，图床换图后缩略图跟着重新生成。
+        """
+        sizes = await self._download_image_sizes(lines)
+        if sizes:
+            self.thumbs.versions = {img: str(size) for img, size in sizes.items()}
+            text = "\n".join(f"{size}\t{img}" for img, size in sizes.items())
+            try:
+                await asyncio.to_thread(save_text, self.wife_sizes_cache_file, text)
+            except OSError:
+                pass
+        return sizes
+
+    def _load_cached_sizes(self) -> None:
+        """启动时读回上次记下的图床大小清单，交给缩略图缓存当版本标记；读不到就算了"""
+        try:
+            with open(self.wife_sizes_cache_file, "r", encoding="utf-8") as f:
+                text = f.read()
+            with open(self.wife_list_cache_file, "r", encoding="utf-8") as f:
+                lines = parse_image_list(f.read())[0]
+        except (OSError, UnicodeDecodeError):
+            return
+        sizes = parse_sizes(text, lines)
+        self.thumbs.versions = {img: str(size) for img, size in sizes.items()}
 
     async def _download_image_list(self) -> list[str]:
         """从图片列表 URL 取回图片标识列表；取不到或内容不像图片列表时记日志并返回空列表
@@ -908,25 +1111,85 @@ class WifePlugin(Star):
     def _local_image_path(self, img: str) -> str | None:
         """图片标识对应的本地图库文件路径；不在本地图库里时返回 None
 
+        本地图库只有一层，图床的图片带着目录（img1/作品!角色.jpg）：先按原样找，
+        再按文件名找。今天的老婆是从图床抽到的、之后本地有了同名图片时，也能用上本地文件。
         图片标识来自远程列表，读取前校验路径没有逃逸出图库目录。
         """
         base = os.path.abspath(self.img_dir)
-        path = os.path.abspath(os.path.join(base, img))
+        for name in dict.fromkeys((img, base_name(img))):
+            path = os.path.abspath(os.path.join(base, name))
+            try:
+                inside = os.path.commonpath([base, path]) == base
+            except ValueError:
+                # Windows 上两个路径不在同一盘符
+                continue
+            if inside and os.path.isfile(path):
+                return path
+        return None
+
+    def _remote_entry(self) -> dict | None:
+        """已保存的图床图片列表，没有可用的列表时返回 None；不联网
+
+        返回 {"lines": 图片标识列表, "set": 同样内容的集合, "by_name": {文件名的比较键: 图片标识},
+        "keys": 其中的角色键, "mtime": 列表文件的修改时间}。按列表文件的修改时间缓存，
+        列表没变就不重新读。
+        """
         try:
-            inside = os.path.commonpath([base, path]) == base
-        except ValueError:
-            # Windows 上两个路径不在同一盘符
+            stat = os.stat(self.wife_list_cache_file)
+        except OSError:
             return None
-        return path if inside and os.path.isfile(path) else None
+        # 修改时间的精度有限，连同文件大小一起比；插件自己写这个文件时会另外作废缓存
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        cached = self._remote_cache
+        if cached is None or cached["stamp"] != stamp:
+            try:
+                with open(self.wife_list_cache_file, "r", encoding="utf-8") as f:
+                    lines = parse_image_list(f.read())[0]
+            except (OSError, UnicodeDecodeError):
+                return None
+            by_name = {}
+            for img in lines:
+                by_name.setdefault(name_key(base_name(img)), img)
+            cached = self._remote_cache = {
+                "stamp": stamp,
+                "mtime": stat.st_mtime,
+                "lines": lines,
+                "set": set(lines),
+                "by_name": by_name,
+                # 列表里的角色键，「本地图片」页对照用
+                "keys": {wife_key(img) for img in lines} - {""},
+            }
+        return cached if cached["lines"] else None
+
+    def _image_source(self, img: str) -> tuple[str | None, str | None]:
+        """一张图片从哪里取：(本地文件路径, 下载地址)，至多一个有值
+
+        今天的老婆记下的图片标识，可能是抽到时图床里的路径，也可能是本地图库里的文件名；
+        之后图片池可能换过（本地有了图片、被清空，或者同步、手动增删过图片）。所以：
+        1. 本地图库里有这张图片（或同名图片）时用本地文件；
+        2. 否则到已保存的图床列表里找：原样在列表里的直接用，不在的按文件名找回带目录的路径；
+        3. 图床列表里也没有（图片已经删除）时两者都是 None：发消息时只发文字，卡片上显示占位。
+           不这样做的话，会拿本地文件名去拼一个图床上并不存在的地址。
+        没有可用的图床列表时无从判断，照原样拼地址。
+        """
+        path = self._local_image_path(img)
+        if path:
+            return path, None
+        entry = self._remote_entry()
+        if entry is None:
+            return None, image_url(self.image_base_url, img)
+        if img not in entry["set"]:
+            img = entry["by_name"].get(name_key(base_name(img)))
+        return None, image_url(self.image_base_url, img) if img else None
 
     def _build_image_component(self, img: str):
-        """根据图片标识构建图片消息组件（本地优先，回退到 URL），失败返回 None"""
+        """根据图片标识构建图片消息组件（本地优先，其次图床）；图片已经不在了或出错时返回 None"""
         try:
-            path = self._local_image_path(img)
+            path, url = self._image_source(img)
             if path:
                 return Image.fromFileSystem(path)
-            # 文件名里的 #、?、% 等要转义，否则地址会从这些字符处被截断，图片发不出来
-            return Image.fromURL(image_url(self.image_base_url, img))
+            # 文件名里的 #、?、% 等已经转义，否则地址会从这些字符处被截断，图片发不出来
+            return Image.fromURL(url) if url else None
         except Exception:
             return None
 
@@ -958,8 +1221,8 @@ class WifePlugin(Star):
         """取一条回复文案（配置里改过就用改过的）并填入占位符"""
         return fill_text(self.reply_texts[key], values)
 
-    def _say_at(self, key: str, qq: str, **values) -> list:
-        """取一条带 {目标} 的文案拼成消息链：{目标} 的位置换成 @qq
+    def _say_at(self, key: str, uid: str, **values) -> list:
+        """取一条带 {目标} 的文案拼成消息链：{目标} 的位置换成 @ 这个人
 
         文案被改得不含 {目标} 时只有文字，不 @ 人。
         """
@@ -967,7 +1230,7 @@ class WifePlugin(Star):
         if after is None:
             return [Plain(before)]
         chain = [Plain(before)] if before else []
-        chain.append(At(qq=qq))
+        chain.append(At(qq=uid))
         if after:
             chain.append(Plain(after))
         return chain
@@ -1099,9 +1362,7 @@ class WifePlugin(Star):
         for item in items:
             img = item.get("img")
             if img and img not in sources:
-                local_path = self._local_image_path(img)
-                url = None if local_path else image_url(self.image_base_url, img)
-                sources[img] = (local_path, url)
+                sources[img] = self._image_source(img)
         thumbs = await self.thumbs.load(sources)
         for item in items:
             item.pop("key", None)
@@ -1133,7 +1394,7 @@ class WifePlugin(Star):
 
     async def group_wives(self, event: AstrMessageEvent):
         """群老婆一览：列出今天群里所有人的老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
         view = group_wives_view(
             self.load_group_config(gid),
@@ -1147,7 +1408,7 @@ class WifePlugin(Star):
 
     async def wife_gallery(self, event: AstrMessageEvent):
         """老婆图鉴：查看自己或 @用户 已解锁的老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
         tid = self.parse_at_target(event) or uid
         profiles = self.load_group_profiles(gid)
@@ -1158,7 +1419,7 @@ class WifePlugin(Star):
                 profiles,
                 tid,
                 uid,
-                event.get_sender_name(),
+                self._nick(event),
                 self._page_arg(self._command_arg(event, "老婆图鉴")),
                 get_today(self.tz),
                 self.gallery_page_size,
@@ -1170,7 +1431,7 @@ class WifePlugin(Star):
 
     async def group_gallery(self, event: AstrMessageEvent):
         """群老婆图鉴：全群合计的收集进度；带页码时翻看更早解锁的老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
         profiles = self.load_group_profiles(gid)
 
@@ -1191,12 +1452,12 @@ class WifePlugin(Star):
 
     async def wife_rank(self, event: AstrMessageEvent):
         """老婆排行：图鉴榜、牛王榜、苦主榜；带榜单名时只看该榜"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
         view = rank_view(
             self.load_group_profiles(gid),
             uid,
-            event.get_sender_name(),
+            self._nick(event),
             pick_boards(self._command_arg(event, "老婆排行")),
             self.rank_top_n,
             self.rank_single_top_n,
@@ -1208,9 +1469,9 @@ class WifePlugin(Star):
 
     async def ntr_wife(self, event: AstrMessageEvent):
         """牛老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
-        nick = event.get_sender_name()
+        nick = self._nick(event)
         today = get_today(self.tz)
 
         tid = self.parse_target(event, "牛老婆")
@@ -1326,9 +1587,9 @@ class WifePlugin(Star):
 
     async def revenge_wife(self, event: AstrMessageEvent):
         """复仇：对今天牛走自己老婆的人反击一次，成功率加倍，不消耗牛老婆次数"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
-        nick = event.get_sender_name()
+        nick = self._nick(event)
         today = get_today(self.tz)
         picked = self.parse_at_target(event)
 
@@ -1422,13 +1683,13 @@ class WifePlugin(Star):
     async def switch_ntr(self, event: AstrMessageEvent):
         """切换 NTR 开关（仅管理员）"""
         uid = str(event.get_sender_id())
-        nick = event.get_sender_name()
+        nick = self._nick(event)
 
         if uid not in self.admins:
             yield event.plain_result(self._say("no_permission", 昵称=nick))
             return
 
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         async with self.get_group_lock(gid):
             new_status = not self.ntr_statuses.get(gid, True)
             self.ntr_statuses[gid] = new_status
@@ -1441,9 +1702,9 @@ class WifePlugin(Star):
 
     async def change_wife(self, event: AstrMessageEvent):
         """换老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
-        nick = event.get_sender_name()
+        nick = self._nick(event)
         today = get_today(self.tz)
 
         # 图片列表在加锁之前取：需要等网络时，不让本群的其他指令跟着排队
@@ -1514,9 +1775,9 @@ class WifePlugin(Star):
         label:    消息中的完整名称（如 "牛老婆"）
         short:    失败提示中的简称（如 "牛"）
         """
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
-        nick = event.get_sender_name()
+        nick = self._nick(event)
         today = get_today(self.tz)
         tid = self.parse_at_target(event) or uid
 
@@ -1578,12 +1839,13 @@ class WifePlugin(Star):
         if failed:
             # 禁言放在锁外；提示按实际结果说，不把没禁成的说成禁言了
             duration = self.reset_mute_duration
-            if duration <= 0:
+            if duration <= 0 or not self._can_mute(event):
+                # 没有开启禁言，或者不知道这个平台怎么禁言
                 key = "reset_fail"
-            elif await self._mute(event, gid, uid, duration):
-                key = "reset_fail_muted"
             else:
-                key = "reset_fail_unmuted"
+                muted = await self._mute(event, uid, duration)
+                key = "reset_fail_muted" if muted else "reset_fail_unmuted"
+                duration = muted or duration
             replies.append(
                 event.plain_result(
                     self._say(key, 昵称=nick, 功能=label, 简称=short, 秒数=duration)
@@ -1593,23 +1855,72 @@ class WifePlugin(Star):
         for reply in replies:
             yield reply
 
-    @staticmethod
-    async def _mute(event: AstrMessageEvent, gid: str, uid: str, duration: int) -> bool:
-        """禁言群成员，返回是否成功
+    def _can_mute(self, event: AstrMessageEvent) -> bool:
+        """知不知道在这个平台上怎么禁言群成员：aiocqhttp、QQ 官方机器人"""
+        return self._platform(event) in (PLATFORM_ONEBOT, *PLATFORMS_QQ_OFFICIAL)
 
-        机器人不是群管理员、对方是群主或管理员、平台不支持禁言时都会失败，只记日志。
+    async def _mute(self, event: AstrMessageEvent, uid: str, duration: int) -> int:
+        """禁言群成员，返回实际禁言的秒数，没禁成时返回 0
+
+        机器人不是群管理员、对方是群主或管理员时会失败，只记日志。
         """
+        gid = str(event.message_obj.group_id)
         try:
+            if self._platform(event) in PLATFORMS_QQ_OFFICIAL:
+                return await self._mute_qq_official(event, uid, duration)
             await event.bot.set_group_ban(
                 group_id=int(gid), user_id=int(uid), duration=duration
             )
-            return True
+            return duration
         except Exception:
             logger.warning(
                 f"群 {gid} 禁言 {uid} 失败：机器人可能不是群管理员，或对方是群主 / 管理员",
                 exc_info=True,
             )
-            return False
+            return 0
+
+    async def _mute_qq_official(
+        self, event: AstrMessageEvent, uid: str, duration: int
+    ) -> int:
+        """在 QQ 官方机器人的群或频道里禁言一个人，返回实际禁言的秒数；失败时抛出异常
+
+        群和频道是两套接口，按收到的原始消息里带的是群 ID 还是频道 ID 区分：
+          群    POST /v2/groups/{group_openid}/restrict_chat_setting，到期时间是 RFC3339 格式
+                的时刻，最长 30 天。qq-botpy 没有封装这个接口，和 AstrBot 的适配器上传图片时
+                一样，直接用它的 HTTP 客户端请求
+          频道  qq-botpy 的 mute_member，时长以秒计
+        两边都要求机器人是管理员，且只能禁言普通成员。
+        """
+        raw = getattr(event.message_obj, "raw_message", None)
+        group_openid = getattr(raw, "group_openid", None)
+        guild_id = getattr(raw, "guild_id", None)
+        api = event.bot.api
+        if group_openid:
+            # qq-botpy 随 AstrBot 的 QQ 官方机器人适配器安装，只在这里用到
+            from botpy.http import Route
+
+            seconds = min(int(duration), QQ_GROUP_MAX_MUTE)
+            until = datetime.now(self.tz).replace(microsecond=0) + timedelta(
+                seconds=seconds
+            )
+            route = Route(
+                "POST",
+                "/v2/groups/{group_openid}/restrict_chat_setting",
+                group_openid=str(group_openid),
+            )
+            member = {
+                "op": "add",
+                "member_openid": uid,
+                "mute_expire_at": until.isoformat(),
+            }
+            await api._http.request(route, json={"members": [member]})
+            return seconds
+        if guild_id:
+            await api.mute_member(
+                guild_id=str(guild_id), user_id=uid, mute_seconds=str(int(duration))
+            )
+            return int(duration)
+        raise RuntimeError("消息里没有群 ID 或频道 ID，无法禁言")
 
     async def reset_ntr(self, event: AstrMessageEvent):
         """重置牛老婆次数"""
@@ -1625,10 +1936,10 @@ class WifePlugin(Star):
 
     async def swap_wife(self, event: AstrMessageEvent):
         """发起交换老婆请求"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         uid = str(event.get_sender_id())
         tid = self.parse_at_target(event)
-        nick = event.get_sender_name()
+        nick = self._nick(event)
         today = get_today(self.tz)
 
         replies = []
@@ -1704,10 +2015,10 @@ class WifePlugin(Star):
 
     async def agree_swap_wife(self, event: AstrMessageEvent):
         """同意交换老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         tid = str(event.get_sender_id())
         uid = self.parse_at_target(event)
-        nick = event.get_sender_name()
+        nick = self._nick(event)
         today = get_today(self.tz)
 
         replies = []
@@ -1767,10 +2078,10 @@ class WifePlugin(Star):
 
     async def reject_swap_wife(self, event: AstrMessageEvent):
         """拒绝交换老婆"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         tid = str(event.get_sender_id())
         uid = self.parse_at_target(event)
-        nick = event.get_sender_name()
+        nick = self._nick(event)
         today = get_today(self.tz)
 
         replies = []
@@ -1799,7 +2110,7 @@ class WifePlugin(Star):
 
     async def view_swap_requests(self, event: AstrMessageEvent):
         """查看当前交换请求"""
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         me = str(event.get_sender_id())
         today = get_today(self.tz)
 
@@ -1876,11 +2187,11 @@ class WifePlugin(Star):
         """
         if str(event.get_sender_id()) not in self.admins:
             yield event.plain_result(
-                self._say("no_permission", 昵称=event.get_sender_name())
+                self._say("no_permission", 昵称=self._nick(event))
             )
             return
 
-        gid = str(event.message_obj.group_id)
+        gid = self._gid(event)
         arg = self._command_arg(event, "清理图鉴").strip(TRAILING_PUNCT)
         confirmed = arg == CONFIRM_WORD
         # 以现在能拿到的图片列表为准；拿不到列表时无从判断，什么都不做
@@ -2030,6 +2341,14 @@ class WifePlugin(Star):
             ("local/replace", self.web_local_replace, "POST", "上传并替换同名图片"),
             ("local/rename", self.web_local_rename, "POST", "给本地图片改名"),
             ("local/delete", self.web_local_delete, "POST", "删除本地图片"),
+            ("local/clear", self.web_local_clear, "POST", "删除全部本地图片"),
+            ("settings", self.web_settings, "GET", "插件设置"),
+            ("settings/save", self.web_settings_save, "POST", "保存插件设置"),
+            ("theme", self.web_theme, "POST", "切换面板外观"),
+            ("sync/preview", self.web_sync_preview, "POST", "预览与图床的同步"),
+            ("sync/start", self.web_sync_start, "POST", "开始与图床同步"),
+            ("sync/progress", self.web_sync_progress, "GET", "同步进度"),
+            ("sync/cancel", self.web_sync_cancel, "POST", "停止同步"),
         )
         try:
             for endpoint, handler, method, desc in routes:
@@ -2067,11 +2386,7 @@ class WifePlugin(Star):
 
     def _pool_is_local(self) -> bool:
         """现在用的是不是本地图库（img/wife 目录里有图片时只用本地图库）"""
-        try:
-            with os.scandir(self.img_dir) as entries:
-                return any(e.is_file() and is_image_name(e.name) for e in entries)
-        except OSError:
-            return False
+        return bool(self._local_images())
 
     @web_api
     async def web_overview(self):
@@ -2100,6 +2415,7 @@ class WifePlugin(Star):
         return json_response(
             {
                 "today": today,
+                "theme": self.panel_theme,
                 "groups": groups,
                 "pool": {
                     "images": len(pool),
@@ -2179,13 +2495,14 @@ class WifePlugin(Star):
         allowed = set(await self._load_wife_pool(refresh=False))
         if any(img not in allowed for img in wanted):
             # 今天的老婆可能不在现在的图片池里：抽到之后图片池从图床换成了本地图片，或者反过来
-            allowed |= self._images_in_use()
+            allowed |= await self._images_in_use()
         sources = {}
         for img in wanted:
             if img in allowed:
-                local_path = self._local_image_path(img)
-                url = None if local_path else image_url(self.image_base_url, img)
-                sources[img] = (local_path, url)
+                source = self._image_source(img)
+                # 本地和图床都已经没有这张图片时不去取，页面上显示占位
+                if any(source):
+                    sources[img] = source
         return json_response({"thumbs": await self.thumbs.load(sources)})
 
     # ---------- 本地图库 ----------
@@ -2207,7 +2524,7 @@ class WifePlugin(Star):
                     files.append((entry.name, stat.st_size, stat.st_mtime))
         return files
 
-    def _images_in_use(self) -> set[str]:
+    async def _images_in_use(self) -> set[str]:
         """今天被某位群友抽到的图片标识（所有群）"""
         today = get_today(self.tz)
         used = set()
@@ -2219,15 +2536,18 @@ class WifePlugin(Star):
             for uid, wife in cfg.items():
                 if has_today_wife(cfg, uid, today) and isinstance(wife.get("img"), str):
                     used.add(wife["img"])
+            # 群多的时候让出事件循环，不卡住群里的指令
+            await asyncio.sleep(0)
         return used
 
-    def _cached_list_size(self) -> int:
-        """图床图片列表的缓存里有多少张图片；不联网，没有缓存时为 0"""
-        try:
-            with open(self.wife_list_cache_file, "r", encoding="utf-8") as f:
-                return len(parse_image_list(f.read())[0])
-        except (OSError, UnicodeDecodeError):
-            return 0
+    def _local_names_in_use(self, in_use, local_names) -> set[str]:
+        """in_use 里的图片对应到本地图库里的哪些文件
+
+        今天的老婆记下的可能是图床里带目录的路径，本地图库里是同名的文件。
+        """
+        by_key = {name_key(name): name for name in local_names}
+        hits = (by_key.get(name_key(base_name(img))) for img in in_use)
+        return {name for name in hits if name}
 
     @staticmethod
     async def _read_upload(upload) -> bytes:
@@ -2254,19 +2574,47 @@ class WifePlugin(Star):
 
     @web_api
     async def web_local(self):
-        """本地图库里的图片，可以搜索、换排序方式，带分页"""
+        """本地图库里的图片，可以搜索、换排序方式，带分页
+
+        顺带按角色对照已保存的图床列表（不联网），并给出这份列表的更新时间：
+        本地有图片时抽老婆不读图床列表，也不会更新它，这份列表可能已经不是图床现在的样子。
+        """
         files = await asyncio.to_thread(self._scan_local_images)
-        return json_response(
-            local_page(
-                files,
-                self._images_in_use(),
-                self._cached_list_size(),
-                request.query.get("q", ""),
-                request.query.get("sort", ""),
-                request.query.get("page", 1, type=int),
-                request.query.get("size", 30, type=int),
-            )
+        in_use = self._local_names_in_use(
+            await self._images_in_use(), [f[0] for f in files]
         )
+        entry = self._remote_entry()
+        updated = (
+            datetime.fromtimestamp(entry["mtime"], self.tz).strftime("%Y-%m-%d %H:%M")
+            if entry
+            else ""
+        )
+        return json_response(
+            {
+                **local_page(
+                    files,
+                    in_use,
+                    entry["keys"] if entry else (),
+                    updated,
+                    request.query.get("q", ""),
+                    request.query.get("sort", ""),
+                    request.query.get("page", 1, type=int),
+                    request.query.get("size", 30, type=int),
+                ),
+                # 今天被群友抽到的本地图片有多少张（整个图库，不只是这一页）
+                "used": len(in_use),
+                # 与图床的同步是不是正在进行：页面据此显示进度入口，并停用上传、改名和删除
+                "syncing": self.sync.running(),
+            }
+        )
+
+    def _ensure_not_syncing(self):
+        """与图床同步期间不让上传、改名、删除：同步是按开始时的本地图片算的方案
+
+        在读取请求内容之前查一次（尽早拒绝），拿到本地图库的锁之后再查一次。
+        """
+        if self.sync.running():
+            raise PanelError("正在与图床同步，完成或停止后才能修改本地图片", 409)
 
     async def _web_local_save(self, overwrite: bool):
         """把上传的一张图片存进本地图库
@@ -2274,6 +2622,7 @@ class WifePlugin(Star):
         文件名就是角色的名字（「作品!角色.jpg」），由页面在上传前拼好；扩展名以图片的
         实际格式为准。已经有同名图片时，overwrite 为 False 不动它，回一个 saved=False。
         """
+        self._ensure_not_syncing()
         upload = (await request.files()).get("file")
         if upload is None or not callable(getattr(upload, "read", None)):
             raise PanelError("未收到图片")
@@ -2291,6 +2640,8 @@ class WifePlugin(Star):
         name = os.path.splitext(name)[0] + ext
 
         async with self._local_lock:
+            # 读取上传内容要花时间，这期间同步可能已经开始：拿到锁之后再确认一次
+            self._ensure_not_syncing()
             existing = [f[0] for f in await asyncio.to_thread(self._scan_local_images)]
             same = find_same_name(existing, name)
             if same and not overwrite:
@@ -2300,6 +2651,7 @@ class WifePlugin(Star):
             await asyncio.to_thread(
                 save_bytes, os.path.join(self.img_dir, target), data
             )
+            self._local_cache = None
         logger.info(
             f"WebUI 面板（{self._web_user()}）往本地图库"
             f"{'替换' if same else '添加'}了图片 {target}（{len(data)} 字节）"
@@ -2327,12 +2679,14 @@ class WifePlugin(Star):
     @web_api
     async def web_local_rename(self):
         """给本地图库里的一张图片改名（改的是「作品!角色」，扩展名保持不变）"""
+        self._ensure_not_syncing()
         body = await self._web_body()
         old = body.get("name")
         new = local_image_name(body.get("new_name"))
         if not new:
             raise PanelError(FILE_NAME_RULE)
         async with self._local_lock:
+            self._ensure_not_syncing()
             existing = [f[0] for f in await asyncio.to_thread(self._scan_local_images)]
             if not isinstance(old, str) or old not in existing:
                 raise PanelError("该图片已不在本地图片中，请刷新页面后重试", 409)
@@ -2342,6 +2696,7 @@ class WifePlugin(Star):
             if find_same_name(existing, new, ignore=old):
                 raise PanelError("本地图片中已存在同名图片", 409)
             os.rename(os.path.join(self.img_dir, old), os.path.join(self.img_dir, new))
+            self._local_cache = None
         logger.info(
             f"WebUI 面板（{self._web_user()}）把本地图片 {old} 改名为 {new}"
         )
@@ -2356,6 +2711,7 @@ class WifePlugin(Star):
     @web_api
     async def web_local_delete(self):
         """删除本地图库里的图片；只删目录里确实有的，已经不在的当作删掉了"""
+        self._ensure_not_syncing()
         names = (await self._web_body()).get("names")
         if not isinstance(names, list) or not names:
             raise PanelError("未选择要删除的图片")
@@ -2364,6 +2720,7 @@ class WifePlugin(Star):
         removed = []
         failed = []
         async with self._local_lock:
+            self._ensure_not_syncing()
             existing = {f[0] for f in await asyncio.to_thread(self._scan_local_images)}
             for name in dict.fromkeys(n for n in names if isinstance(n, str)):
                 if name not in existing:
@@ -2374,6 +2731,7 @@ class WifePlugin(Star):
                 except OSError:
                     logger.error(f"删除本地图片 {name} 失败", exc_info=True)
                     failed.append(name)
+            self._local_cache = None
         if removed:
             logger.info(
                 f"WebUI 面板（{self._web_user()}）删除了 {len(removed)} 张本地图片：{removed}"
@@ -2386,6 +2744,266 @@ class WifePlugin(Star):
                 "left": len(existing) - len(removed),
             }
         )
+
+    @web_api
+    async def web_local_clear(self):
+        """删除本地图库里的全部图片；只删目录第一层里的图片文件，别的文件和子目录不动
+
+        页面在弹窗里确认之后才会请求，并带上打开弹窗时看到的图片张数 count：
+        这期间图库变了（比如别的页面刚上传过图片）就不执行，免得删掉没看到过的图片。
+        """
+        self._ensure_not_syncing()
+        body = await self._web_body()
+        count = body.get("count")
+        if (
+            body.get("confirm") is not True
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+        ):
+            raise PanelError("请先在页面上确认该操作")
+
+        def remove_all(names) -> tuple[int, list[str]]:
+            removed, failed = 0, []
+            for name in names:
+                try:
+                    os.remove(os.path.join(self.img_dir, name))
+                    removed += 1
+                except OSError:
+                    logger.error(f"删除本地图片 {name} 失败", exc_info=True)
+                    failed.append(name)
+            return removed, failed
+
+        async with self._local_lock:
+            self._ensure_not_syncing()
+            existing = [f[0] for f in await asyncio.to_thread(self._scan_local_images)]
+            if not existing:
+                raise PanelError("本地图片中没有图片")
+            if len(existing) != count:
+                raise PanelError("本地图片在此期间发生了变化，请刷新页面后重试", 409)
+            # 可能有几千张，放到线程里删
+            removed, failed = await asyncio.to_thread(remove_all, existing)
+            self._local_cache = None
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）删除了全部本地图片：共 {len(existing)} 张，"
+            f"删除 {removed} 张"
+            + (f"，{len(failed)} 张删除失败：{failed}" if failed else "")
+        )
+        return json_response(
+            {
+                "removed": removed,
+                "failed": len(failed),
+                # 全部删掉之后，抽老婆改回使用图床的图片列表
+                "left": len(failed),
+            }
+        )
+
+    # ---------- 与图床同步 ----------
+    # 把图床新增的图片下载到本地图库，把图床替换过内容的重新下载，把图床已经删除的
+    # 从本地删掉。方案怎么算、怎么执行在 sync.py；这里负责取图床列表和大小清单、
+    # 校验页面传来的内容、加锁和发起。
+    # 删除和覆盖都不能恢复，所以分两步：先预览方案，页面确认后带着方案的指纹来开始。
+
+    def _sizes_url(self) -> str:
+        """图床大小清单的地址：和图片列表在同一个目录下的 sizes.txt"""
+        parts = urlsplit(self.image_list_url)
+        path = parts.path.rsplit("/", 1)[0] + "/" + SIZES_FILE
+        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+    async def _download_image_sizes(self, remote: list[str]) -> dict[str, int]:
+        """取回图床的大小清单 {图片标识: 字节数}；取不到时返回空字典
+
+        清单是可选的：图床没有提供、地址不对或内容不是清单时，同步退回只按文件名对照。
+        """
+        url = self._sizes_url()
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url) as resp:
+                    if resp.status != 200:
+                        # 每次刷新图片列表都会来取一次，图床没有这份清单很常见，不必提醒
+                        logger.debug(
+                            f"图床没有提供图片大小清单（{url} 返回 HTTP {resp.status}）"
+                        )
+                        return {}
+                    text = await resp.text()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"获取图床的图片大小清单失败: {exc!r}")
+            return {}
+        sizes = parse_sizes(text, remote)
+        if not sizes:
+            logger.debug(f"{url} 的内容不是图片大小清单")
+        return sizes
+
+    async def _current_sizes(self) -> dict[str, int]:
+        """最近一次刷新图片列表时取到的大小清单；还在取就等它取完"""
+        task = self._sizes_task
+        if task is None:
+            return {}
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                # 被更晚的一次刷新顶替了
+                return {}
+            raise
+
+    async def _scan_for_sync(self) -> tuple[list[str], dict[str, int]]:
+        """本地图库里的文件名，以及各自的大小"""
+        files = await asyncio.to_thread(self._scan_local_images)
+        return [f[0] for f in files], {f[0]: f[1] for f in files}
+
+    @web_api
+    async def web_sync_preview(self):
+        """重新获取图床的图片列表和大小清单，对照本地图库给出同步方案；不动本地图片"""
+        if self.sync.running():
+            raise PanelError("同步正在进行，完成或停止后才能重新预览", 409)
+        # 以现在的图床列表为准，不用缓存；已经有一次获取在进行时等它的结果
+        remote = await asyncio.shield(self._start_list_refresh())
+        if not remote:
+            raise PanelError(
+                "无法获取图床的图片列表，请检查插件设置中的「图片列表 URL」，或稍后重试", 503
+            )
+        sizes = await self._current_sizes()
+        in_use = await self._images_in_use()
+        async with self._local_lock:
+            local, local_sizes = await self._scan_for_sync()
+            known = await asyncio.to_thread(self.sync.load_known)
+            plan = plan_sync(remote, local, known, sizes, local_sizes)
+            if not (plan["download"] or plan["update"] or plan["removed"]):
+                # 本地已经和图床一致：记下这些图片来自图床，以后图床删了、换了才认得出来
+                await asyncio.to_thread(self.sync.save_known, plan["kept"])
+        self._sync_preview = (remote, sizes, time.monotonic())
+        return json_response(
+            sync_report(plan, known, len(local), bool(sizes), in_use)
+        )
+
+    @staticmethod
+    def _name_list(body: dict, key: str) -> list[str]:
+        """页面传来的一组文件名；不是字符串列表时抛出 PanelError"""
+        names = body.get(key, [])
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise PanelError(f"{key} 必须是文件名的列表")
+        return names
+
+    @web_api
+    async def web_sync_start(self):
+        """按预览过的方案开始同步
+
+        extras:   「本地独有」的图片里勾选了要一并删除的
+        replaces: 「同名但大小不同」的图片里勾选了要用图床的图片覆盖的
+        """
+        body = await self._web_body()
+        extras = self._name_list(body, "extras")
+        replaces = self._name_list(body, "replaces")
+        if self.sync.running():
+            raise PanelError("同步已经在进行中", 409)
+        preview = self._sync_preview
+        if preview is None or time.monotonic() - preview[2] > SYNC_PREVIEW_SECONDS:
+            raise PanelError("预览已过期，请重新预览", 409)
+        remote, sizes, _ = preview
+        async with self._local_lock:
+            local, local_sizes = await self._scan_for_sync()
+            known = await asyncio.to_thread(self.sync.load_known)
+            # 用预览时取到的图床列表重新算一遍：本地图片变了的话方案就不一样了
+            plan = plan_sync(remote, local, known, sizes, local_sizes)
+            if body.get("token") != plan_token(plan):
+                raise PanelError("本地图片在预览之后发生了变化，请重新预览", 409)
+            if not set(extras) <= set(plan["extra"]) or not set(replaces) <= {
+                name for _, name in plan["differ"]
+            }:
+                raise PanelError("勾选的图片不在预览的范围内，请重新预览", 409)
+            if not (
+                plan["download"] or plan["update"] or plan["removed"] or extras or replaces
+            ):
+                raise PanelError("没有需要同步的内容")
+            self.sync.start(plan, extras, replaces, self.image_base_url, sizes)
+            self._sync_preview = None
+        updates = [name for _, name in plan["update"]]
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）开始与图床同步：下载 {len(plan['download'])} 张，"
+            f"更新图床替换过的 {len(updates)} 张 {updates}，"
+            f"另外覆盖勾选的 {len(replaces)} 张 {replaces}，"
+            f"删除图床已删除的 {len(plan['removed'])} 张 {plan['removed']}，"
+            f"另外删除勾选的 {len(extras)} 张 {extras}"
+        )
+        return json_response(self.sync.snapshot())
+
+    @web_api
+    async def web_sync_progress(self):
+        """最近一次同步的进度或结果"""
+        return json_response(self.sync.snapshot())
+
+    @web_api
+    async def web_sync_cancel(self):
+        """停止正在进行的同步
+
+        还在下载时停得下来：图库不改动，已经下载的图片留在暂存目录，下次同步接着用。
+        已经开始把图片放进图库时停不下来，这里会等它做完，返回的状态是「完成」。
+        """
+        await self.sync.cancel()
+        state = self.sync.status.get("state")
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）停止了与图床的同步"
+            + ("（已经在改动图库，等它做完了）" if state == "done" else "")
+        )
+        return json_response(self.sync.snapshot())
+
+    # ---------- 外观 ----------
+
+    @web_api
+    async def web_theme(self):
+        """记下面板的外观（跟随 WebUI / 日间 / 夜间）；由面板右上角的按钮切换"""
+        theme = (await self._web_body()).get("theme")
+        if not isinstance(theme, str) or theme not in PANEL_THEMES:
+            raise PanelError("外观只能是跟随 WebUI、日间或夜间")
+        await asyncio.to_thread(save_json, self.panel_file, {"theme": theme})
+        self.panel_theme = theme
+        return json_response({"theme": theme})
+
+    # ---------- 设置 ----------
+    # 设置页按 _conf_schema.json 生成，改的就是插件配置本身：保存时写回 AstrBot 的插件配置
+    # 文件，和在 AstrBot 插件配置页里修改是同一份。保存后重新读取配置，不需要重载插件。
+
+    @web_api
+    async def web_settings(self):
+        """设置页的内容：分组、配置定义和现在的值"""
+        schema = await asyncio.to_thread(load_settings_schema)
+        return json_response(settings_payload(schema, self.config))
+
+    @web_api
+    async def web_settings_save(self):
+        """保存页面提交的设置 {配置键: 值}，可以只提交改过的几项；全部通过校验才保存"""
+        schema = await asyncio.to_thread(load_settings_schema)
+        updates = check_settings(schema, (await self._web_body()).get("values"))
+        save = getattr(self.config, "save_config", None)
+        if not callable(save):
+            raise PanelError("当前环境不支持在面板中保存设置，请在 AstrBot 的插件配置页修改", 501)
+
+        missing = object()
+        before = {key: self.config.get(key, missing) for key in updates}
+        try:
+            for key, value in updates.items():
+                if isinstance(value, dict):
+                    # 文案类只提交了改过的几条，并进原有的内容里
+                    current = self.config.get(key)
+                    value = {**(current if isinstance(current, dict) else {}), **value}
+                self.config[key] = value
+            save()
+        except Exception:
+            # 没存进去：内存里的配置也退回原样，页面上看到的和实际生效的保持一致
+            for key, value in before.items():
+                if value is missing:
+                    self.config.pop(key, None)
+                else:
+                    self.config[key] = value
+            raise
+        self._init_config()
+        logger.info(
+            f"WebUI 面板（{self._web_user()}）修改了插件设置：{'、'.join(updates)}"
+        )
+        return json_response(settings_payload(schema, self.config))
 
     @web_api
     async def web_ntr(self):
@@ -2571,8 +3189,16 @@ class WifePlugin(Star):
             logger.info(f"已清理 {removed} 张不再使用的老婆缩略图")
 
     async def terminate(self):
-        """插件卸载时停止后台任务：每天零点的清理，以及可能正在进行的图片列表刷新"""
-        for name in ("_daily_cleanup_task", "_list_refresh_task"):
+        """插件停用、重载、卸载时停止后台任务：每天零点的清理、图片列表和大小清单的刷新、图床同步
+
+        同步如果已经开始改动图库，会等它做完（见 GallerySync.cancel）。
+        """
+        # 之后到达的面板请求不再处理（见 web_api）
+        self._closed = True
+        sync = getattr(self, "sync", None)
+        if sync is not None:
+            await sync.cancel()
+        for name in ("_daily_cleanup_task", "_list_refresh_task", "_sizes_task"):
             task = getattr(self, name, None)
             if task and not task.done():
                 task.cancel()

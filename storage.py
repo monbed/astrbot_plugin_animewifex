@@ -18,6 +18,23 @@ STREAK_KEEP_DAYS = 7
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
 # 图片文件名（含目录）的长度上限
 MAX_IMAGE_NAME = 255
+# config 目录里不是群数据的 JSON 文件（不带扩展名）
+RESERVED_NAMES = {"records", "swap_requests", "ntr_status"}
+
+
+def is_group_file_id(gid) -> bool:
+    """群标识能不能用作数据文件名
+
+    各群的数据按「<群标识>.json」存放。QQ 的群号是纯数字；别的平台的群标识如果带着
+    路径分隔符，拼出来的路径会落到数据目录外面，和插件自己的文件重名时会互相覆盖。
+    """
+    return (
+        isinstance(gid, str)
+        and 0 < len(gid) <= 128
+        and gid not in RESERVED_NAMES
+        and not gid.startswith(".")
+        and not any(ch in "/\\" or ord(ch) < 32 for ch in gid)
+    )
 
 
 class DataUnreadable(Exception):

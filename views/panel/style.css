@@ -1,6 +1,8 @@
 /* 二次元老婆 · WebUI 面板
-   两套外观和图片卡片的模板是一家：亮色主题用「甜心粉彩」，暗色主题用「星空夜色」。
-   AstrBot 把当前主题写在 <html data-theme="light|dark"> 上。 */
+   两套外观和图片卡片的模板是一家：日间用「甜心粉彩」，夜间用「星空夜色」。
+   用哪一套由 <html> 上的两个属性决定：
+   - data-skin="light|dark"：页面脚本按面板的外观设置写上的，有它就以它为准；
+   - data-theme="light|dark"：AstrBot 写上的 WebUI 当前主题，脚本还没运行时先按它显示。 */
 
 :root {
   color-scheme: light;
@@ -32,9 +34,12 @@
   /* 爱心和四角星，用作遮罩图形 */
   --heart: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 21.2s-7.6-4.7-10.1-9.5C0.2 8.2 1.9 3.9 5.8 3.9c2.3 0 4 1.3 6.2 3.7 2.2-2.4 3.9-3.7 6.2-3.7 3.9 0 5.6 4.3 3.9 7.8C19.6 16.5 12 21.2 12 21.2z'/%3E%3C/svg%3E");
   --spark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 0c1 7 5 11 12 12-7 1-11 5-12 12-1-7-5-11-12-12 7-1 11-5 12-12z'/%3E%3C/svg%3E");
+  /* 月亮和太阳，用在日间 / 夜间切换按钮上 */
+  --moon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z'/%3E%3C/svg%3E");
+  --sun: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='5'/%3E%3Cpath d='M12 1v3M12 20v3M1 12h3M20 12h3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1' stroke='black' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
 }
 
-:root[data-theme="dark"] {
+:root:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) {
   color-scheme: dark;
   --a1: #ff8ad1;
   --a2: #9d8cff;
@@ -162,15 +167,15 @@ select {
 .deco .d6 { bottom: 40px; right: 3%; width: 28px; height: 28px; background: var(--a1); opacity: 0.5; }
 .deco .d7 { bottom: 34%; right: -20px; width: 80px; height: 80px; opacity: 0.4; transform: rotate(-20deg); }
 
-[data-theme="dark"] .deco .d1 {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .deco .d1 {
   /* 夜空里换成月亮旁边的一颗大星 */
   top: 22px; right: 5%; width: 54px; height: 54px; opacity: 0.85; transform: none;
   -webkit-mask-image: var(--spark);
   mask-image: var(--spark);
 }
 
-[data-theme="dark"] .deco .d5,
-[data-theme="dark"] .deco .d7 {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .deco .d5,
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .deco .d7 {
   opacity: 0.12;
 }
 
@@ -244,14 +249,14 @@ select {
   -webkit-text-stroke: 9px #fff;
 }
 
-[data-theme="dark"] .title {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .title {
   background: linear-gradient(180deg, #fff 38%, var(--a1) 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
 }
 
-[data-theme="dark"] .title::before {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .title::before {
   content: none;
 }
 
@@ -284,10 +289,40 @@ select {
   font-size: 13px;
 }
 
-.hero .refresh {
+.hero .tools {
   position: absolute;
   top: 12px;
   right: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* 日间 / 夜间切换按钮上的图标 */
+.ico {
+  width: 16px;
+  height: 16px;
+  background: currentColor;
+  -webkit-mask: var(--moon) center / contain no-repeat;
+  mask: var(--moon) center / contain no-repeat;
+}
+
+.ico.sun {
+  -webkit-mask-image: var(--sun);
+  mask-image: var(--sun);
+}
+
+.btn.theme {
+  box-shadow: var(--lift-sm);
+}
+
+@media (max-width: 900px) {
+  .hero .tools {
+    position: static;
+    margin-top: 8px;
+  }
 }
 
 /* ---------- 页签 ---------- */
@@ -354,7 +389,7 @@ select {
   backdrop-filter: blur(8px);
 }
 
-[data-theme="dark"] .panel {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .panel {
   border-width: 1px;
 }
 
@@ -479,6 +514,8 @@ select {
 
 input[type="search"],
 input[type="text"],
+input[type="number"],
+textarea,
 select {
   min-height: 34px;
   padding: 4px 14px;
@@ -489,18 +526,183 @@ select {
 }
 
 input[type="search"],
-input[type="text"] {
+input[type="text"],
+input[type="number"] {
   min-width: 0;
 }
 
-input::placeholder {
+textarea {
+  width: 100%;
+  min-height: 96px;
+  padding: 8px 14px;
+  border-radius: 16px;
+  font: inherit;
+  resize: vertical;
+}
+
+input::placeholder,
+textarea::placeholder {
   color: var(--mute);
   opacity: 0.8;
 }
 
 input:focus,
+textarea:focus,
 select:focus {
   border-color: var(--a1);
+}
+
+input.invalid {
+  border-color: var(--danger);
+}
+
+/* ---------- 设置 ---------- */
+
+.setting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 300px);
+  align-items: center;
+  gap: 6px 20px;
+  padding: 12px 0;
+  border-top: 2px dotted var(--line);
+}
+
+.sec-title + .setting,
+.texts > .setting:first-of-type {
+  border-top: 0;
+}
+
+.setting .label {
+  font-weight: 700;
+}
+
+.setting .help {
+  margin-top: 2px;
+  color: var(--mute);
+  font-size: 12px;
+}
+
+.setting .control {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.setting .control > input[type="text"],
+.setting .control > input[type="number"],
+.setting .control > select {
+  width: 100%;
+}
+
+/* 文案这类较长的文字：说明在上，输入框占满一行 */
+.setting.wide {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.setting.wide .control {
+  justify-content: flex-start;
+}
+
+/* 开关 */
+.switch {
+  position: relative;
+  display: inline-block;
+  width: 50px;
+  height: 28px;
+  cursor: pointer;
+}
+
+.switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.switch span {
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  pointer-events: none;
+  transition: background-color 0.15s;
+}
+
+.switch span::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: transform 0.15s;
+}
+
+.switch input:checked + span {
+  border-color: transparent;
+  background: linear-gradient(90deg, var(--a1), var(--a2));
+}
+
+.switch input:checked + span::after {
+  transform: translateX(22px);
+}
+
+.switch input:focus-visible + span {
+  outline: 3px solid var(--a2);
+  outline-offset: 2px;
+}
+
+/* 多选：可以点的小标签 */
+.pick-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 2px dashed var(--a1);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.pick-chip input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.pick-chip.on {
+  border-style: solid;
+  border-color: transparent;
+  background: linear-gradient(90deg, var(--a1), var(--a2));
+  color: #fff;
+}
+
+.pick-chip:focus-within {
+  outline: 3px solid var(--a2);
+  outline-offset: 2px;
+}
+
+details.texts > summary {
+  padding: 6px 0;
+  color: var(--deep);
+  font-weight: 700;
+  cursor: pointer;
 }
 
 .search {
@@ -555,7 +757,7 @@ select:focus {
   transition: transform 0.12s;
 }
 
-[data-theme="dark"] .group {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .group {
   border-width: 1px;
 }
 
@@ -593,7 +795,7 @@ select:focus {
   box-shadow: var(--lift);
 }
 
-[data-theme="dark"] .stat {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .stat {
   border-width: 1px;
 }
 
@@ -625,7 +827,7 @@ select:focus {
   overflow: hidden;
 }
 
-[data-theme="dark"] .bar {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .bar {
   border-width: 1px;
 }
 
@@ -657,7 +859,7 @@ select:focus {
   transition: transform 0.15s;
 }
 
-[data-theme="dark"] .card {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .card {
   border-color: var(--panel-edge);
   box-shadow: var(--lift-sm);
 }
@@ -959,6 +1161,61 @@ tr.selected td {
   color: var(--a1);
 }
 
+/* 带勾选框的清单（同步时逐张选择要不要删除） */
+.changes.checks {
+  padding-left: 0;
+  list-style: none;
+}
+
+.changes.checks label {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.changes.checks input {
+  flex: none;
+  margin-top: 4px;
+  accent-color: var(--a1);
+}
+
+/* 「全部删除」弹窗里的风险提示：标题、说明、要勾选的确认项、倒计时 */
+.risk b {
+  display: block;
+  font-size: 15px;
+}
+
+.risk p {
+  margin: 6px 0;
+}
+
+.risk label {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0 4px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.risk input {
+  flex: none;
+  margin-top: 4px;
+  accent-color: var(--danger);
+}
+
+.risk .hint {
+  margin-bottom: 0;
+  color: inherit;
+  opacity: 0.85;
+}
+
+.dialog .bar {
+  margin: 10px 0;
+}
+
 h3 {
   margin-top: 12px;
   color: var(--deep);
@@ -1015,7 +1272,7 @@ h3 {
   backdrop-filter: blur(12px);
 }
 
-[data-theme="dark"] .dock {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .dock {
   border-width: 1px;
   background: rgba(40, 34, 84, 0.92);
 }
@@ -1055,7 +1312,7 @@ h3 {
   animation: pop 0.16s ease-out;
 }
 
-[data-theme="dark"] .dialog {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) .dialog {
   border-width: 1px;
   background: #251f52;
 }
@@ -1178,7 +1435,7 @@ h3 {
   transition: opacity 0.2s, transform 0.2s;
 }
 
-[data-theme="dark"] #toast {
+:is([data-skin="dark"], [data-theme="dark"]:not([data-skin])) #toast {
   border-width: 1px;
   background: #2b2560;
 }
@@ -1218,9 +1475,12 @@ h3 {
     font-size: 26px;
   }
 
-  .hero .refresh {
-    position: static;
-    margin-top: 6px;
+  .setting {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .setting .control {
+    justify-content: flex-start;
   }
 
   .panel {

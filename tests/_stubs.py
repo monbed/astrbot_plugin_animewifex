@@ -62,9 +62,15 @@ class Result:
     def __init__(self, chain):
         self.chain = chain
         self.t2i = None
+        # 插件有没有声明这条回复是否按 Markdown 发送（None=没有声明）
+        self.markdown = None
 
     def use_t2i(self, flag):
         self.t2i = flag
+        return self
+
+    def use_markdown(self, flag=True):
+        self.markdown = flag
         return self
 
     @property
@@ -92,22 +98,96 @@ class Bot:
         self.bans.append((group_id, user_id, duration))
 
 
-class Event:
-    """一条群消息。at 里的人会像 aiocqhttp 那样把「@昵称(QQ号)」拼进 message_str"""
+class QQOfficialClient:
+    """qq-botpy 的 Client 的替身：只有禁言用到的两个接口
 
-    def __init__(self, text, uid="1001", nick="小明", gid="555", at=(), bot=None):
-        chain = [At(qq, f"用户{qq}") for qq in at]
-        suffix = "".join(f" @用户{qq}({qq})" for qq in at)
-        self.message_str = text + suffix
+    群里的禁言没有封装好的方法，走 api._http.request(route, json=...)；
+    频道里的禁言是 api.mute_member(...)。can_mute=False 时两个都失败（机器人不是管理员）。
+    """
+
+    def __init__(self, can_mute=True):
+        self.can_mute = can_mute
+        self.requests = []
+        self.muted = []
+        self.api = types.SimpleNamespace(
+            _http=types.SimpleNamespace(request=self._request),
+            mute_member=self._mute_member,
+        )
+
+    async def _request(self, route, json=None):
+        if not self.can_mute:
+            raise RuntimeError("forbidden")
+        self.requests.append((route, json))
+        return {}
+
+    async def _mute_member(self, guild_id, user_id, mute_end_timestamp=None, mute_seconds=None):
+        if not self.can_mute:
+            raise RuntimeError("forbidden")
+        self.muted.append((guild_id, user_id, mute_seconds))
+
+
+class Event:
+    """一条群消息，各平台适配器给出的样子不同，按 platform 仿造
+
+    aiocqhttp（默认）: at 里是 QQ 号，message_str 里拼着「@昵称(QQ号)」，event.bot 是协议端
+    qq_official(_webhook): at 里是成员 ID，At(qq=成员ID)，message_str 里留着 <@成员ID>；
+                      markup=True 仿造旧版适配器：不解析 @ 别人，只在文字里留标记。
+                      event.bot 是 qq-botpy 的客户端；guild 不为空表示这是频道里的消息
+                      （原始消息带频道 ID），否则是群消息（原始消息带群 ID）
+    别的平台名按 aiocqhttp 的样子仿造，只是 get_platform_name() 不同。
+    text 是去掉唤醒前缀和 @机器人 之后的文字；at_first=True 时 @ 写在文字前面。
+    """
+
+    SELF_IDS = {"qq_official": "BOT0PENID", "qq_official_webhook": "BOT0PENID"}
+
+    def __init__(
+        self,
+        text,
+        uid="1001",
+        nick="小明",
+        gid="555",
+        at=(),
+        bot=None,
+        platform="aiocqhttp",
+        at_first=False,
+        markup=False,
+        guild="",
+    ):
+        self.platform = platform
+        self.self_id = self.SELF_IDS.get(platform, "10000")
+        raw = None
+        if platform.startswith("qq_official"):
+            # 机器人自己总是被 @ 到的；它的标记已经被适配器从文字里去掉
+            chain = [At(self.self_id, "")] + ([] if markup else [At(qq, "") for qq in at])
+            marks = [f"<@{qq}>" for qq in at]
+            self.bot = bot or QQOfficialClient()
+            raw = (
+                types.SimpleNamespace(guild_id=guild, channel_id=gid)
+                if guild
+                else types.SimpleNamespace(group_openid=gid)
+            )
+        else:
+            chain = [At(qq, f"用户{qq}") for qq in at]
+            marks = [f"@用户{qq}({qq})" for qq in at]
+            self.bot = bot or Bot()
+        parts = [*marks, text] if at_first else [text, *marks]
+        self.message_str = " ".join(part for part in parts if part)
         self.message_obj = types.SimpleNamespace(
-            group_id=gid, message=[*chain, Plain(text)]
+            group_id=gid, message=[*chain, Plain(text)], raw_message=raw
         )
         self.uid = uid
         self.nick = nick
-        self.bot = bot or Bot()
         self.is_at_or_wake_command = False
         self.sent = []
         self.send_error = None
+        # 插件有没有调用 stop_event()：调用后这条消息不再交给后面的插件和 LLM
+        self.stopped = False
+
+    def stop_event(self):
+        self.stopped = True
+
+    def get_platform_name(self):
+        return self.platform
 
     def get_sender_id(self):
         return self.uid
@@ -116,7 +196,7 @@ class Event:
         return self.nick
 
     def get_self_id(self):
-        return "10000"
+        return self.self_id
 
     def get_group_id(self):
         return self.message_obj.group_id
@@ -134,10 +214,20 @@ class Event:
 
 
 class Config(dict):
-    """插件配置：AstrBotConfig 本身就是 dict"""
+    """插件配置：AstrBotConfig 本身就是 dict
 
-    def save_config(self):
-        pass
+    saved 是保存过的次数；save_error 不为空时保存会抛出它，用来模拟配置文件写不进去。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.saved = 0
+        self.save_error = None
+
+    def save_config(self, replace_config=None):
+        if self.save_error:
+            raise self.save_error
+        self.saved += 1
 
 
 class Context:

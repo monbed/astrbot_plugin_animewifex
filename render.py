@@ -261,15 +261,21 @@ class ThumbnailStore:
         self.cache_dir = cache_dir
         # {图片标识: 上次失败的时间}
         self._failed: dict[str, float] = {}
+        # {图床里的图片标识: 版本标记}，由插件按图床的大小清单填入。图床换了图而
+        # 文件名没变时，标记跟着变，旧的缩略图就不会再被用到
+        self.versions: dict[str, str] = {}
 
     def _cache_path(self, img: str, local_path: str | None) -> str:
-        """缓存文件路径；本地图片把修改时间算进去，换图后自动重新生成"""
-        stamp = ""
+        """缓存文件路径；换图后自动重新生成
+
+        本地图片把修改时间算进去，图床的图片把版本标记算进去（没有标记时只按名字）。
+        """
+        stamp = self.versions.get(img, "")
         if local_path:
             try:
                 stamp = str(os.path.getmtime(local_path))
             except OSError:
-                pass
+                stamp = ""
         digest = hashlib.sha1(f"{img}|{stamp}".encode("utf-8")).hexdigest()
         return os.path.join(self.cache_dir, f"{digest}.jpg")
 
