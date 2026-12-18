@@ -825,7 +825,7 @@ class WifePlugin(Star):
         if not is_group_file_id(self._gid(event)):
             return
 
-        if self.need_prefix and not event.is_at_or_wake_command:
+        if bool(event.is_at_or_wake_command) != self.need_prefix:
             return
 
         cmd = self._match_command(self._clean_text(event))

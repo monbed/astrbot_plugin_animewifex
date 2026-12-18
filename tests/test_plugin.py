@@ -2528,9 +2528,17 @@ class SettingsTest(WebCase):
     async def test_need_prefix_takes_effect(self):
         replies, _ = await self.say("查老婆")
         self.assertEqual(len(replies), 1)
+        # 未开启触发前缀时，带触发前缀/唤醒的消息不触发插件
+        wake_event = _stubs.Event("查老婆", uid="1001", nick="群友1001", gid=GID)
+        wake_event.is_at_or_wake_command = True
+        self.assertEqual([r async for r in self.plugin.on_all_messages(wake_event)], [])
         await self.save({"need_prefix": True})
         replies, _ = await self.say("查老婆")
         self.assertEqual(replies, [])
+        # 开启触发前缀后，带触发前缀/唤醒的消息才会触发插件
+        wake_event = _stubs.Event("查老婆", uid="1001", nick="群友1001", gid=GID)
+        wake_event.is_at_or_wake_command = True
+        self.assertEqual(len([r async for r in self.plugin.on_all_messages(wake_event)]), 1)
 
     async def test_bad_values_are_rejected_as_a_whole(self):
         before = dict(self.plugin.config)
